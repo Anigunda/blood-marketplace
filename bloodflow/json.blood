@@ -1,0 +1,634 @@
+namespace bloodflow
+
+pub struct Pair {
+    pub k: str
+    pub v: Json
+}
+
+pub enum Json {
+    Null,
+    Bool { v: bool },
+    Num { v: f64 },
+    Str { v: str },
+    Arr { v: Vec<Json> },
+    Obj { v: Vec<Pair> },
+}
+
+pub fn json_clone(j: Json) -> Json {
+    match j {
+        Json.Null => Json.Null,
+        Json.Bool { v } => Json.Bool { v },
+        Json.Num { v } => Json.Num { v },
+        Json.Str { v } => Json.Str { v: v.clone() },
+        Json.Arr { v } => {
+            let out: Vec<Json> = []
+            for i in 0..v.len() { out.push(json_clone(v[i])) }
+            Json.Arr { v: out }
+        }
+        Json.Obj { v } => {
+            let out: Vec<Pair> = []
+            for i in 0..v.len() { out.push(Pair { k: v[i].k.clone(), v: json_clone(v[i].v) }) }
+            Json.Obj { v: out }
+        }
+    }
+}
+
+pub fn json_get(j: Json, key: str) -> Json {
+    match j {
+        Json.Obj { v } => {
+            for i in 0..v.len() {
+                if v[i].k == key { return json_clone(v[i].v) }
+            }
+            Json.Null
+        }
+        _ => Json.Null,
+    }
+}
+
+pub fn json_has(j: Json, key: str) -> bool {
+    match j {
+        Json.Obj { v } => {
+            for i in 0..v.len() {
+                if v[i].k == key { return true }
+            }
+            false
+        }
+        _ => false,
+    }
+}
+
+// Allocation-light field access: no subtree clone (unlike json_get + json_str).
+pub fn json_get_str(j: Json, key: str, fallback: str) -> str {
+    match j {
+        Json.Obj { v } => {
+            for i in 0..v.len() {
+                if v[i].k == key { return json_str(v[i].v, fallback) }
+            }
+            fallback.clone()
+        }
+        _ => fallback.clone(),
+    }
+}
+
+pub fn json_get_num(j: Json, key: str, fallback: f64) -> f64 {
+    match j {
+        Json.Obj { v } => {
+            for i in 0..v.len() {
+                if v[i].k == key { return json_num(v[i].v, fallback) }
+            }
+            fallback
+        }
+        _ => fallback,
+    }
+}
+
+pub fn json_get_bool(j: Json, key: str, fallback: bool) -> bool {
+    match j {
+        Json.Obj { v } => {
+            for i in 0..v.len() {
+                if v[i].k == key { return json_bool(v[i].v, fallback) }
+            }
+            fallback
+        }
+        _ => fallback,
+    }
+}
+
+pub fn json_set_owned(move j: Json, key: str, move val: Json) -> Json {
+    match j {
+        Json.Obj { v } => {
+            let pairs = v
+            let hit: i64 = -1
+            for i in 0..pairs.len() {
+                if pairs[i].k == key { hit = i.to_i64(); break }
+            }
+            if hit >= 0 {
+                pairs[hit.to_u64()].v = move val
+            } else {
+                pairs.push(Pair { k: key.clone(), v: move val })
+            }
+            Json.Obj { v: pairs }
+        }
+        _ => Json.Obj { v: [Pair { k: key.clone(), v: move val }] },
+    }
+}
+
+pub fn json_set(j: Json, key: str, val: Json) -> Json {
+    json_set_owned(json_clone(j), key, json_clone(val))
+}
+
+// Compact preview for execution logs so multi-million-row arrays are never deep-cloned into logs.
+pub fn json_preview(j: Json) -> Json {
+    match j {
+        Json.Arr { v } => {
+            if v.len() <= 20 { return json_clone(j) }
+            let sample: Vec<Json> = []
+            for i in 0..3 { sample.push(json_clone(v[i])) }
+            Json.Obj { v: [
+                Pair { k: "_preview", v: Json.Str { v: "array" } },
+                Pair { k: "length", v: Json.Num { v: v.len().to_f64() } },
+                Pair { k: "sample", v: Json.Arr { v: sample } },
+            ] }
+        }
+        _ => json_clone(j),
+    }
+}
+
+// Zero-clone direct top-level object field lookup as string (for fast json_to_csv).
+pub fn json_field_str_direct(j: Json, key: str) -> str {
+    match j {
+        Json.Obj { v } => {
+            for i in 0..v.len() {
+                if v[i].k == key { return json_str(v[i].v, "") }
+            }
+            ""
+        }
+        _ => "",
+    }
+}
+
+pub fn json_str(j: Json, fallback: str) -> str {
+    match j {
+        Json.Str { v } => v.clone(),
+        Json.Num { v } => num_to_str(v),
+        Json.Bool { v } => if v { "true" } else { "false" },
+        _ => fallback.clone(),
+    }
+}
+
+pub fn json_num(j: Json, fallback: f64) -> f64 {
+    match j {
+        Json.Num { v } => v,
+        Json.Str { v } => std.num.parse_f64(v) ?? fallback,
+        Json.Bool { v } => if v { 1.0 } else { 0.0 },
+        _ => fallback,
+    }
+}
+
+pub fn json_bool(j: Json, fallback: bool) -> bool {
+    match j {
+        Json.Bool { v } => v,
+        Json.Str { v } => v == "true" || v == "1",
+        Json.Num { v } => v != 0.0,
+        _ => fallback,
+    }
+}
+
+pub fn json_truthy(j: Json) -> bool {
+    match j {
+        Json.Null => false,
+        Json.Bool { v } => v,
+        Json.Num { v } => v != 0.0,
+        Json.Str { v } => v.len() > 0 && v != "false",
+        Json.Arr { v } => v.len() > 0,
+        Json.Obj { v } => v.len() > 0,
+    }
+}
+
+pub fn num_to_str(v: f64) -> str {
+    if v == v.to_i64().to_f64() && v < 9007199254740992.0 && v > -9007199254740992.0 {
+        let n = v.to_i64()
+        return "$n"
+    }
+    "$v"
+}
+
+pub fn json_escape_into(mut out: str, s: str) {
+    // Fast path: most strings need no escaping; push whole, no per-byte work.
+    let clean = true
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c == 34 || c == 92 || c < 32 { clean = false }
+    }
+    out.push("\"")
+    if clean {
+        out.push(s)
+        out.push("\"")
+        return
+    }
+    let run = 0
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c == 34 || c == 92 || c < 32 {
+            if i > run { out.push(s[run..i]) }
+            if c == 34 { out.push("\\\"") }
+            else if c == 92 { out.push("\\\\") }
+            else if c == 10 { out.push("\\n") }
+            else if c == 13 { out.push("\\r") }
+            else if c == 9 { out.push("\\t") }
+            else {
+                out.push("\\u00")
+                let hex = "0123456789abcdef"
+                out.push(hex[c.to_u64() / 16..c.to_u64() / 16 + 1])
+                out.push(hex[c.to_u64() % 16..c.to_u64() % 16 + 1])
+            }
+            run = i + 1
+        }
+    }
+    if s.len() > run { out.push(s[run..s.len()]) }
+    out.push("\"")
+}
+
+pub fn json_encode(j: Json) -> str {
+    let out = ""
+    encode_into(mut out, j)
+    out
+}
+
+pub fn encode_into(mut out: str, j: Json) {
+    match j {
+        Json.Null => out.push("null"),
+        Json.Bool { v } => out.push(if v { "true" } else { "false" }),
+        Json.Num { v } => out.push(num_to_str(v)),
+        Json.Str { v } => json_escape_into(mut out, v),
+        Json.Arr { v } => {
+            out.push("[")
+            for i in 0..v.len() {
+                if i > 0 { out.push(",") }
+                encode_into(mut out, v[i])
+            }
+            out.push("]")
+        }
+        Json.Obj { v } => {
+            out.push("{")
+            for i in 0..v.len() {
+                if i > 0 { out.push(",") }
+                json_escape_into(mut out, v[i].k)
+                out.push(":")
+                encode_into(mut out, v[i].v)
+            }
+            out.push("}")
+        }
+    }
+}
+
+pub struct Parser {
+    pub s: str
+    pub i: u64
+    pub depth: u64
+    pub err: str
+}
+
+pub fn p_peek(p: Parser) -> u8 {
+    if p.i >= p.s.len() { 0 } else { p.s.byte(p.i) }
+}
+
+pub fn p_ws(mut p: Parser) {
+    while p.i < p.s.len() {
+        let c = p.s.byte(p.i)
+        if c == 32 || c == 10 || c == 13 || c == 9 { p.i += 1 } else { return }
+    }
+}
+
+pub fn parse_json_owned(move text: str) -> Json {
+    let p = Parser { s: move text, i: 0, depth: 0, err: "" }
+    parse_value(mut p)
+}
+
+pub fn parse_json_checked_owned(move text: str) -> (Json, str) {
+    let p = Parser { s: move text, i: 0, depth: 0, err: "" }
+    let v = parse_value(mut p)
+    p_ws(mut p)
+    if p.err.len() == 0 && p.i < p.s.len() { p.err = "trailing characters at ${p.i}" }
+    (v, p.err.clone())
+}
+
+pub fn parse_json(text: str) -> Json {
+    parse_json_owned(text.clone())
+}
+
+pub fn parse_json_checked(text: str) -> (Json, str) {
+    parse_json_checked_owned(text.clone())
+}
+
+// Parse newline-delimited JSON objects (JSONL / NDJSON) into a Vec<Json>.
+pub fn parse_jsonl_chunk(move text: str) -> Vec<Json> {
+    let items: Vec<Json> = []
+    let p = Parser { s: move text, i: 0, depth: 0, err: "" }
+    while p.i < p.s.len() {
+        p_ws(mut p)
+        if p.i >= p.s.len() { break }
+        p.err = ""
+        let v = parse_value(mut p)
+        if p.err.len() == 0 {
+            items.push(move v)
+        } else {
+            // Skip malformed line cleanly to next newline
+            while p.i < p.s.len() && p.s.byte(p.i) != 10u8 { p.i += 1 }
+        }
+    }
+    items
+}
+
+pub fn parse_value(mut p: Parser) -> Json {
+    if p.err.len() > 0 { return Json.Null }
+    p_ws(mut p)
+    let c = p_peek(p)
+    if c == 123 { return parse_obj(mut p) }
+    if c == 91 { return parse_arr(mut p) }
+    if c == 34 { return Json.Str { v: parse_string(mut p) } }
+    if c == 116 {
+        if p.i + 4 <= p.s.len() && p.s[p.i..p.i + 4] == "true" {
+            p.i += 4
+            return Json.Bool { v: true }
+        }
+        p.err = "invalid literal at ${p.i}"
+        return Json.Null
+    }
+    if c == 102 {
+        if p.i + 5 <= p.s.len() && p.s[p.i..p.i + 5] == "false" {
+            p.i += 5
+            return Json.Bool { v: false }
+        }
+        p.err = "invalid literal at ${p.i}"
+        return Json.Null
+    }
+    if c == 110 {
+        if p.i + 4 <= p.s.len() && p.s[p.i..p.i + 4] == "null" {
+            p.i += 4
+            return Json.Null
+        }
+        p.err = "invalid literal at ${p.i}"
+        return Json.Null
+    }
+    parse_number(mut p)
+}
+
+pub fn parse_obj(mut p: Parser) -> Json {
+    if p.depth >= 128 {
+        p.err = "JSON nesting depth exceeded (max 128)"
+        return Json.Null
+    }
+    p.depth += 1
+    p.i += 1
+    let out: Vec<Pair> = []
+    p_ws(mut p)
+    if p_peek(p) == 125 {
+        p.i += 1
+        p.depth -= 1
+        return Json.Obj { v: out }
+    }
+    loop {
+        p_ws(mut p)
+        if p_peek(p) != 34 {
+            p.err = "expected object key at ${p.i}"
+            p.depth -= 1
+            return Json.Obj { v: out }
+        }
+        let key = parse_string(mut p)
+        if p.err.len() > 0 { p.depth -= 1; return Json.Obj { v: out } }
+        p_ws(mut p)
+        if p_peek(p) == 58 { p.i += 1 } else {
+            p.err = "expected colon at ${p.i}"
+            p.depth -= 1
+            return Json.Obj { v: out }
+        }
+        let val = parse_value(mut p)
+        if p.err.len() > 0 { p.depth -= 1; return Json.Obj { v: out } }
+        out.push(Pair { k: key, v: val })
+        p_ws(mut p)
+        let c = p_peek(p)
+        if c == 44 {
+            p.i += 1
+            continue
+        }
+        if c == 125 {
+            p.i += 1
+        } else {
+            p.err = "expected } at ${p.i}"
+        }
+        p.depth -= 1
+        return Json.Obj { v: out }
+    }
+}
+
+pub fn parse_arr(mut p: Parser) -> Json {
+    if p.depth >= 128 {
+        p.err = "JSON nesting depth exceeded (max 128)"
+        return Json.Null
+    }
+    p.depth += 1
+    p.i += 1
+    let out: Vec<Json> = []
+    p_ws(mut p)
+    if p_peek(p) == 93 {
+        p.i += 1
+        p.depth -= 1
+        return Json.Arr { v: out }
+    }
+    loop {
+        let val = parse_value(mut p)
+        if p.err.len() > 0 { p.depth -= 1; return Json.Arr { v: out } }
+        out.push(val)
+        p_ws(mut p)
+        let c = p_peek(p)
+        if c == 44 {
+            p.i += 1
+            continue
+        }
+        if c == 93 {
+            p.i += 1
+        } else {
+            p.err = "expected ] at ${p.i}"
+        }
+        p.depth -= 1
+        return Json.Arr { v: out }
+    }
+}
+
+pub fn parse_string(mut p: Parser) -> str {
+    p.i += 1
+    let start = p.i
+    // Fast path: scan to closing quote; no escapes -> one slice copy.
+    while p.i < p.s.len() {
+        let c = p.s.byte(p.i)
+        if c == 34 {
+            let out = p.s[start..p.i].clone()
+            p.i += 1
+            return out
+        }
+        if c == 92 { break }
+        p.i += 1
+    }
+    if p.i >= p.s.len() {
+        p.err = "unterminated string"
+        return p.s[start..p.i].clone()
+    }
+    let out = p.s[start..p.i].clone()
+    while p.i < p.s.len() {
+        let c = p.s.byte(p.i)
+        if c == 34 {
+            p.i += 1
+            return out
+        }
+        if c == 92 {
+            p.i += 1
+            if p.i >= p.s.len() { p.err = "unterminated escape"; return out }
+            let e = p.s.byte(p.i)
+            p.i += 1
+            if e == 110 { out.push("\n") }
+            else if e == 114 { out.push("\r") }
+            else if e == 116 { out.push("\t") }
+            else if e == 98 { out.push("\u{8}") }
+            else if e == 102 { out.push("\u{c}") }
+            else if e == 117 {
+                let code = parse_hex4(mut p)
+                push_utf8(mut out, code)
+            } else if e < 128 {
+                out.push(p.s[p.i - 1..p.i])
+            }
+            continue
+        }
+        let run = p.i
+        while p.i < p.s.len() {
+            let d = p.s.byte(p.i)
+            if d == 34 || d == 92 { break }
+            p.i += 1
+        }
+        if p.i > run { out.push(p.s[run..p.i]) }
+    }
+    p.err = "unterminated string"
+    out
+}
+
+pub fn parse_hex4(mut p: Parser) -> u64 {
+    let code: u64 = 0
+    for _ in 0..4 {
+        if p.i >= p.s.len() { return code }
+        let c = p.s.byte(p.i)
+        p.i += 1
+        code = code * 16
+        if c >= 48 && c <= 57 { code += (c - 48).to_u64() }
+        else if c >= 97 && c <= 102 { code += (c - 87).to_u64() }
+        else if c >= 65 && c <= 70 { code += (c - 55).to_u64() }
+    }
+    code
+}
+
+pub fn push_utf8(mut out: str, code: u64) {
+    if code < 128 {
+        let b: Vec<u8> = [code.to_u8()]
+        out.push(std.text.from_utf8(b) ?? "?")
+    } else if code < 2048 {
+        let b: Vec<u8> = [(192 + code / 64).to_u8(), (128 + code % 64).to_u8()]
+        out.push(std.text.from_utf8(b) ?? "?")
+    } else {
+        let b: Vec<u8> = [(224 + code / 4096).to_u8(), (128 + (code / 64) % 64).to_u8(), (128 + code % 64).to_u8()]
+        out.push(std.text.from_utf8(b) ?? "?")
+    }
+}
+
+pub fn parse_number(mut p: Parser) -> Json {
+    let start = p.i
+    let n = p.s.len()
+    let neg = false
+    if p.i < n && p.s.byte(p.i) == 45u8 {
+        neg = true
+        p.i += 1
+    }
+    let val: f64 = 0.0
+    let digits: u64 = 0
+    while p.i < n {
+        let c = p.s.byte(p.i)
+        if c >= 48u8 && c <= 57u8 {
+            val = val * 10.0 + (c - 48u8).to_f64()
+            digits += 1
+            p.i += 1
+        } else { break }
+    }
+    let has_dot = false
+    if p.i < n && p.s.byte(p.i) == 46u8 {
+        has_dot = true
+        p.i += 1
+        let scale: f64 = 0.1
+        let fdigits: u64 = 0
+        while p.i < n {
+            let c = p.s.byte(p.i)
+            if c >= 48u8 && c <= 57u8 {
+                val = val + (c - 48u8).to_f64() * scale
+                scale = scale * 0.1
+                fdigits += 1
+                p.i += 1
+            } else { break }
+        }
+        if fdigits == 0 {
+            p.err = "invalid number at ${start}"
+            return Json.Null
+        }
+        digits += fdigits
+    }
+    let has_exp = false
+    if p.i < n && (p.s.byte(p.i) == 101u8 || p.s.byte(p.i) == 69u8) {
+        has_exp = true
+        p.i += 1
+        if p.i < n && (p.s.byte(p.i) == 45u8 || p.s.byte(p.i) == 43u8) { p.i += 1 }
+        while p.i < n {
+            let c = p.s.byte(p.i)
+            if c >= 48u8 && c <= 57u8 { p.i += 1 } else { break }
+        }
+    }
+    if digits == 0 {
+        p.err = "unexpected character at ${start}"
+        if p.i == start { p.i += 1 }
+        return Json.Null
+    }
+    if has_exp || (has_dot && digits > 15) {
+        let text = p.s[start..p.i]
+        let num = std.num.parse_f64(text) ?? {
+            p.err = "invalid number at ${start}"
+            return Json.Null
+        }
+        return Json.Num { v: num }
+    }
+    Json.Num { v: if neg { 0.0 - val } else { val } }
+}
+
+pub fn json_path(j: Json, path: str) -> Json {
+    if path.len() == 0 { return json_clone(j) }
+    let parts = path.split(".")
+    json_path_rec(j, parts, 0)
+}
+
+// Borrowed traversal: only the leaf is cloned, not every intermediate subtree.
+pub fn json_path_rec(j: Json, parts: Vec<str>, idx: u64) -> Json {
+    if idx >= parts.len() { return json_clone(j) }
+    match j {
+        Json.Obj { v } => {
+            for k in 0..v.len() {
+                if v[k].k == parts[idx] { return json_path_rec(v[k].v, parts, idx + 1) }
+            }
+            Json.Null
+        }
+        Json.Arr { v } => {
+            let n = std.num.parse_u64(parts[idx]) ?? 999999
+            if n >= v.len() { Json.Null } else { json_path_rec(v[n], parts, idx + 1) }
+        }
+        _ => Json.Null,
+    }
+}
+
+test "json roundtrip" {
+    let src = "{\"a\":[1,2.5,\"x\\n y\",true,null],\"b\":{\"c\":\"hi\"}}"
+    let (v, err) = parse_json_checked(src)
+    assert err.len() == 0
+    assert json_encode(v) == src
+    assert json_str(json_path(v, "b.c"), "") == "hi"
+    assert json_num(json_path(v, "a.1"), 0.0) == 2.5
+}
+
+test "json unicode escape" {
+    let v = parse_json("\"\\u0041\\u20b9\"")
+    assert json_str(v, "") == "A₹"
+}
+
+test "json depth limit and bad literals" {
+    let deep = ""
+    for _ in 0..200 { deep.push("[") }
+    for _ in 0..200 { deep.push("]") }
+    let (_v1, derr) = parse_json_checked(deep)
+    assert derr.contains("depth")
+    let (_v2, lerr) = parse_json_checked("tXYZ")
+    assert lerr.len() > 0
+    let (_v3, nerr) = parse_json_checked("---")
+    assert nerr.len() > 0
+}

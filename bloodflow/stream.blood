@@ -1,0 +1,652 @@
+namespace bloodflow
+
+// Streaming chunked data pipeline engine for BloodFlow.
+// Processes arbitrarily large CSV, JSONL/NDJSON, and JSON-array files in ~512 KB
+// chunks so 1M–10M+ row pipelines execute at constant ~8–15 MB peak RSS, with
+// immediate early-stop on `limit` nodes and streaming chunked writes to disk.
+
+const BF_CHUNK_TARGET: u64 = 524288
+const BF_READ_SIZE: u64 = 131072
+const BF_MAX_RECORD: u64 = 67108864
+
+struct StreamPlan {
+    in_path: str,
+    in_fmt: str,       // "csv" | "jsonl" | "json"
+    out_path: str,     // "" if no terminal file-write
+    out_fmt: str,      // "csv" | "jsonl" | "json"
+    stage_nodes: Vec<u64>,
+    has_limit: bool,
+    limit_count: u64,
+    has_topk: bool,
+    sort_field: str,
+    sort_desc: bool,
+    out_node_idx: i64, // -1 if no terminal file-write
+}
+
+fn infer_data_fmt(path: str, explicit: str) -> str {
+    let f = ascii_lower(explicit.trim())
+    if f == "csv" || f == "jsonl" || f == "ndjson" || f == "json" {
+        return if f == "ndjson" { "jsonl" } else { f }
+    }
+    let lp = ascii_lower(path)
+    if lp.ends_with(".csv") { return "csv" }
+    if lp.ends_with(".jsonl") || lp.ends_with(".ndjson") { return "jsonl" }
+    if lp.ends_with(".json") { return "json" }
+    ""
+}
+
+fn build_stream_plan(wf: Workflow, order: Vec<u64>, from_idx: Vec<i64>, to_idx: Vec<i64>, trigger_input: Json) -> Option<StreamPlan> needs { std.sys.Env, std.sys.Process } {
+    let n = order.len()
+    if n < 2 || wf.edges.len() != n - 1 { return Option.None }
+    // Verify strictly linear chain: order[k] -> order[k+1] with empty port.
+    for k in 0..n - 1 {
+        let want_from = order[k].to_i64()
+        let want_to = order[k + 1].to_i64()
+        let found = false
+        for e in 0..wf.edges.len() {
+            if from_idx[e] == want_from && to_idx[e] == want_to && wf.edges[e].port.len() == 0 {
+                found = true
+                break
+            }
+        }
+        if !found { return Option.None }
+    }
+    let n0 = wf.nodes[order[0]]
+    if n0.kind != "file" || json_get_str(n0.params, "operation", "read") != "read" {
+        return Option.None
+    }
+    let base = data_dir()
+    let raw_in = substitute(json_get_str(n0.params, "path", ""), trigger_input, wf.vars)
+    let (ok_in, in_path) = safe_data_path(raw_in, base)
+    if !ok_in || path_has_symlink(in_path, base) { return Option.None }
+    let in_fmt = infer_data_fmt(in_path, json_get_str(n0.params, "format", ""))
+    if in_fmt.len() == 0 { return Option.None }
+
+    // Check optional terminal file(write) node.
+    let last_node = wf.nodes[order[n - 1]]
+    let out_node_idx: i64 = -1
+    let out_path = ""
+    let out_fmt = ""
+    let stage_end = n
+    if last_node.kind == "file" && json_get_str(last_node.params, "operation", "read") == "write" {
+        if json_get_str(last_node.params, "content", "").len() > 0 { return Option.None }
+        let raw_out = substitute(json_get_str(last_node.params, "path", "data/output.json"), trigger_input, wf.vars)
+        let (ok_out, opath) = safe_data_path(raw_out, base)
+        if !ok_out || path_has_symlink(opath, base) { return Option.None }
+        let ofmt = infer_data_fmt(opath, json_get_str(last_node.params, "format", ""))
+        if ofmt.len() == 0 { return Option.None }
+        out_node_idx = order[n - 1].to_i64()
+        out_path = opath
+        out_fmt = ofmt
+        stage_end = n - 1
+    }
+
+    // Verify all intermediate stages are row-local streamable ops (plus optional Top-K sort|limit).
+    let stages: Vec<u64> = []
+    let has_limit = false
+    let limit_count: u64 = 18446744073709551615
+    let has_topk = false
+    let sort_field = ""
+    let sort_desc = false
+    let k: u64 = 1
+    while k < stage_end {
+        let nd = wf.nodes[order[k]]
+        if nd.kind == "filter" || nd.kind == "set" {
+            if has_topk { return Option.None } // stages after top-k sort not supported in stream mode
+            stages.push(order[k])
+            k += 1
+        } else if nd.kind == "sort" {
+            // Bounded Top-K streaming: sort immediately followed by limit K (K <= 100,000).
+            if has_topk || k + 1 >= stage_end { return Option.None }
+            let nxt = wf.nodes[order[k + 1]]
+            if nxt.kind != "limit" { return Option.None }
+            let raw_c = json_get_num(nxt.params, "count", 10.0)
+            let c: u64 = if raw_c <= 0.0 { 0 } else if raw_c > 100000.0 { return Option.None } else { raw_c.to_u64() }
+            has_topk = true
+            has_limit = true
+            limit_count = c
+            sort_field = json_get_str(nd.params, "field", "")
+            sort_desc = json_get_bool(nd.params, "descending", false)
+            k += 2
+        } else if nd.kind == "limit" {
+            let raw_c = json_get_num(nd.params, "count", 10.0)
+            let c: u64 = if raw_c <= 0.0 { 0 } else if raw_c > 100000000.0 { 100000000 } else { raw_c.to_u64() }
+            has_limit = true
+            if c < limit_count { limit_count = c }
+            stages.push(order[k])
+            k += 1
+        } else if nd.kind == "transform" {
+            let m = json_get_str(nd.params, "mode", "json")
+            if m == "pick" {
+                if has_topk { return Option.None }
+                stages.push(order[k])
+                k += 1
+            } else if m == "jsonToCsv" && out_node_idx >= 0 {
+                out_fmt = "csv"
+                k += 1
+            } else {
+                return Option.None
+            }
+        } else {
+            return Option.None
+        }
+    }
+    // Without a terminal file(write), only stream when bounded by a limit stage.
+    if out_node_idx < 0 && (!has_limit || limit_count > 100000) {
+        return Option.None
+    }
+    Option.Some(StreamPlan {
+        in_path, in_fmt, out_path, out_fmt,
+        stage_nodes: stages, has_limit, limit_count,
+        has_topk, sort_field, sort_desc, out_node_idx,
+    })
+}
+
+fn prune_topk(items: Vec<Json>, field: str, desc: bool, k_limit: u64) -> Vec<Json> {
+    let n = items.len()
+    if n == 0 || k_limit == 0 { return [] }
+    let k_is_num: Vec<bool> = Vec.with_capacity<bool>(n)
+    let k_num: Vec<f64> = Vec.with_capacity<f64>(n)
+    let k_str: Vec<str> = Vec.with_capacity<str>(n)
+    let idx: Vec<u64> = Vec.with_capacity<u64>(n)
+    let is_simple = !field.contains(".")
+    for i in 0..n {
+        let kv = if is_simple { json_get(items[i], field) } else { json_path(items[i], field) }
+        let is_n = is_num(kv)
+        k_is_num.push(is_n)
+        k_num.push(if is_n { json_num(kv, 0.0) } else { 0.0 })
+        k_str.push(if is_n { "" } else { json_str(kv, "") })
+        idx.push(i)
+    }
+    bf_qsort_idx(k_is_num, k_num, k_str, mut idx, 0, n, desc)
+    let keep = if n < k_limit { n } else { k_limit }
+    let out: Vec<Json> = Vec.with_capacity<Json>(keep)
+    for i in 0..keep { out.push(json_clone(items[idx[i]])) }
+    out
+}
+
+// ---------- quote-aware CSV chunk scanner ----------
+
+struct BfCsvScan {
+    pos: u64,
+    state: u64, // 0 field-start, 1 in-field, 2 in-quotes, 3 after-quote
+    boundary: u64,
+}
+
+fn bf_csv_scan_more(mut scan: BfCsvScan, buf: std.bytes.Bytes, limit: u64) {
+    let view: [u8] = buf.view_of()
+    let n = buf.len()
+    while scan.pos < n && !(scan.boundary >= limit && scan.boundary > 0) {
+        if scan.state == 2 {
+            let q = std.bytes.find_byte(view, scan.pos, n, 34u8)
+            if q >= n { scan.pos = n; break }
+            if q + 1 >= n { scan.pos = q; break }
+            if view[q + 1] == 34u8 { scan.pos = q + 2; continue }
+            scan.state = 3
+            scan.pos = q + 1
+            continue
+        }
+        let q = std.bytes.find_byte(view, scan.pos, n, 34u8)
+        if q == scan.pos {
+            if scan.state == 0 { scan.state = 2 }
+            scan.pos += 1
+            continue
+        }
+        let seg = q
+        if limit <= 1 {
+            let nl = std.bytes.find_byte(view, scan.pos, seg, 10u8)
+            let cr = std.bytes.find_byte(view, scan.pos, seg, 13u8)
+            let first = if nl < cr { nl } else { cr }
+            if first < seg {
+                if view[first] == 13u8 && first + 1 >= n { scan.pos = first; break }
+                scan.boundary = if view[first] == 13u8 && view[first + 1] == 10u8 { first + 2 } else { first + 1 }
+                scan.pos = scan.boundary
+                scan.state = 0
+                break
+            }
+        } else {
+            let last_nl = std.bytes.rfind_byte(view[scan.pos..seg], 10u8)
+            if last_nl is Option.Some(off) {
+                let cand = scan.pos + off + 1
+                if cand > scan.boundary { scan.boundary = cand }
+            }
+            let last_cr = std.bytes.rfind_byte(view[scan.pos..seg], 13u8)
+            if last_cr is Option.Some(off) {
+                let at = scan.pos + off
+                if at + 1 < n && at + 1 > scan.boundary { scan.boundary = at + 1 }
+            }
+        }
+        if seg >= n && view[n - 1] == 13u8 && scan.boundary < n { scan.pos = n - 1; break }
+        scan.state = if seg > scan.pos && view[seg - 1] == 44u8 { 0 } else { 1 }
+        if seg == scan.boundary { scan.state = 0 }
+        scan.pos = seg
+    }
+}
+
+// ---------- quote/depth-aware JSON-array element chunk scanner ----------
+
+struct BfJsonArrScan {
+    pos: u64,
+    depth: u64,
+    in_str: bool,
+    esc: bool,
+    boundary: u64,      // byte end of last complete element (before ',' or ']')
+    consume_end: u64,   // byte offset past trailing ',' or ']'
+    done_arr: bool,
+}
+
+fn bf_json_arr_scan_more(mut sc: BfJsonArrScan, buf: std.bytes.Bytes, target: u64) {
+    let view: [u8] = buf.view_of()
+    let n = buf.len()
+    while sc.pos < n && !sc.done_arr {
+        if sc.boundary >= target && sc.boundary > 0 { break }
+        let c = view[sc.pos]
+        if sc.in_str {
+            if sc.esc {
+                sc.esc = false
+                sc.pos += 1
+                continue
+            }
+            if c == 92u8 {
+                sc.esc = true
+                sc.pos += 1
+                continue
+            }
+            if c == 34u8 {
+                sc.in_str = false
+                sc.pos += 1
+                continue
+            }
+            // Fast jump to next quote or backslash; bound backslash search to nq so we never scan the whole chunk!
+            let nq = std.bytes.find_byte(view, sc.pos, n, 34u8)
+            let nb = std.bytes.find_byte(view, sc.pos, nq, 92u8)
+            sc.pos = if nb < nq { nb } else { nq }
+            continue
+        }
+        if c == 34u8 {
+            sc.in_str = true
+            sc.pos += 1
+            continue
+        }
+        if c == 123u8 || c == 91u8 {
+            sc.depth += 1
+            sc.pos += 1
+            continue
+        }
+        if c == 125u8 || c == 93u8 {
+            if sc.depth == 0 && c == 93u8 {
+                sc.boundary = sc.pos
+                sc.consume_end = sc.pos + 1
+                sc.done_arr = true
+                sc.pos += 1
+                break
+            }
+            if sc.depth > 0 { sc.depth -= 1 }
+            sc.pos += 1
+            continue
+        }
+        if c == 44u8 && sc.depth == 0 {
+            sc.boundary = sc.pos
+            sc.consume_end = sc.pos + 1
+            sc.pos += 1
+            continue
+        }
+        sc.pos += 1
+    }
+}
+
+fn strip_bom_buf(mut buf: std.bytes.Bytes) {
+    if buf.len() >= 3 {
+        let v: [u8] = buf.view_of()
+        if v[0] == 239u8 && v[1] == 187u8 && v[2] == 191u8 {
+            buf.consume(3)
+        }
+    }
+}
+
+// ---------- per-chunk row-local stage runner ----------
+
+fn apply_stream_stages(wf: Workflow, stage_nodes: Vec<u64>, move batch: Vec<Json>) -> Vec<Json> {
+    let cur = batch
+    for si in 0..stage_nodes.len() {
+        if cur.len() == 0 { return cur }
+        let nd = wf.nodes[stage_nodes[si]]
+        if nd.kind == "filter" {
+            let field = json_get_str(nd.params, "field", "")
+            let op = json_get_str(nd.params, "operator", "truthy")
+            let right = json_get(nd.params, "value")
+            let next: Vec<Json> = []
+            for i in 0..cur.len() {
+                if filter_item_matches(cur[i], field, op, right) {
+                    next.push(json_clone(cur[i]))
+                }
+            }
+            cur = move next
+        } else if nd.kind == "set" {
+            let fields = json_get(nd.params, "fields")
+            let next: Vec<Json> = Vec.with_capacity<Json>(cur.len())
+            for i in 0..cur.len() {
+                next.push(apply_set_obj(cur[i], fields, wf.vars))
+            }
+            cur = move next
+        } else if nd.kind == "transform" {
+            let fnames = pick_field_names(nd.params)
+            let next: Vec<Json> = Vec.with_capacity<Json>(cur.len())
+            for i in 0..cur.len() {
+                next.push(apply_pick_obj(cur[i], fnames))
+            }
+            cur = move next
+        }
+    }
+    cur
+}
+
+// ---------- streaming execution entrypoint ----------
+
+pub fn try_execute_streaming(wf: Workflow, order: Vec<u64>, from_idx: Vec<i64>, to_idx: Vec<i64>, trigger_input: Json) -> Option<RunResult> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+    let plan = build_stream_plan(wf, order, from_idx, to_idx, trigger_input)?
+    let fd_res = try std.sys.Fs.open(plan.in_path, std.sys.OpenHow.Read)
+    let in_fd = match fd_res {
+        .Ok(f) => f,
+        .Err(_) => return Option.None, // let normal path emit standard file-not-found error
+    }
+
+    let buf = std.bytes.Bytes.with_capacity(BF_CHUNK_TARGET + BF_READ_SIZE)
+    let eof = false
+    let got0 = std.sys.Fs.read_some_max(in_fd, mut buf, BF_READ_SIZE) ?? 0
+    if got0 == 0 { eof = true }
+    strip_bom_buf(mut buf)
+
+    // For .json files, sniff first non-whitespace byte: only stream top-level arrays '['.
+    let csv_headers: Vec<str> = []
+    let csv_scan = BfCsvScan { pos: 0, state: 0, boundary: 0 }
+    let jarr_scan = BfJsonArrScan { pos: 0, depth: 0, in_str: false, esc: false, boundary: 0, consume_end: 0, done_arr: false }
+
+    if plan.in_fmt == "json" {
+        let v: [u8] = buf.view_of()
+        let ws: u64 = 0
+        while ws < buf.len() && (v[ws] == 32u8 || v[ws] == 9u8 || v[ws] == 10u8 || v[ws] == 13u8) { ws += 1 }
+        if ws >= buf.len() || v[ws] != 91u8 {
+            let _ = try std.sys.Fs.close(move in_fd)
+            return Option.None
+        }
+        buf.consume(ws + 1)
+    } else if plan.in_fmt == "csv" {
+        while true {
+            bf_csv_scan_more(mut csv_scan, buf, 1)
+            if csv_scan.boundary > 0 || eof { break }
+            if buf.len() > BF_MAX_RECORD {
+                let _ = try std.sys.Fs.close(move in_fd)
+                return Option.Some(RunResult { status: "error", output: Json.Null, logs: [], error: "CSV header exceeds 64MB limit" })
+            }
+            let got = std.sys.Fs.read_some_max(in_fd, mut buf, BF_READ_SIZE) ?? 0
+            if got == 0 { eof = true }
+        }
+        if buf.len() > 0 {
+            let end = if csv_scan.boundary > 0 { csv_scan.boundary } else { buf.len() }
+            let hend = end
+            if hend > 0 && buf.view_of()[hend - 1] == 10u8 { hend -= 1 }
+            if hend > 0 && buf.view_of()[hend - 1] == 13u8 { hend -= 1 }
+            let hline = buf.to_str_range(0, hend) ?? ""
+            csv_headers = parse_csv_headers(hline)
+            buf.consume(end)
+            csv_scan.pos = 0
+            csv_scan.state = 0
+            csv_scan.boundary = 0
+        }
+    }
+
+    // Open streaming output file if terminal file(write) is present.
+    let write_to_file = plan.out_node_idx >= 0
+    let out_fd_opt: Option<std.os.Fd> = if write_to_file {
+        let odir = parent_dir(plan.out_path)
+        if odir.len() > 0 { std.sys.Fs.make_dir_all(odir) ?? () }
+        let ofd_res = try std.sys.Fs.open(plan.out_path, std.sys.OpenHow.Truncate)
+        match ofd_res {
+            .Ok(f) => Option.Some(move f),
+            .Err(_) => {
+                let _ = try std.sys.Fs.close(move in_fd)
+                return Option.Some(RunResult { status: "error", output: Json.Null, logs: [], error: "file write failed: ${plan.out_path}" })
+            }
+        }
+    } else {
+        Option.None
+    }
+
+    let out_buf: str = ""
+    let out_bytes: u64 = 0
+    let out_csv_headers: Vec<str> = []
+    let wrote_header = false
+    if write_to_file && plan.out_fmt == "json" { out_buf.push("[") }
+
+    let collected: Vec<Json> = []
+    let total_in: u64 = 0
+    let total_out: u64 = 0
+    let stream_err = ""
+    let chunk_target: u64 = if !plan.has_topk && plan.has_limit && plan.limit_count <= 100 { 65536 } else { BF_CHUNK_TARGET }
+
+    // Main constant-memory chunked streaming loop
+    while true {
+        if !plan.has_topk && plan.has_limit && total_out >= plan.limit_count { break }
+
+        let batch: Vec<Json> = []
+        if plan.in_fmt == "csv" {
+            let chunk_text = ""
+            while true {
+                bf_csv_scan_more(mut csv_scan, buf, chunk_target)
+                if csv_scan.boundary >= chunk_target {
+                    chunk_text = buf.to_str_range(0, csv_scan.boundary) ?? ""
+                    buf.consume(csv_scan.boundary)
+                    csv_scan.pos = csv_scan.pos - csv_scan.boundary
+                    csv_scan.boundary = 0
+                    break
+                }
+                if eof {
+                    if buf.len() > 0 {
+                        chunk_text = buf.to_str_range(0, buf.len()) ?? ""
+                        buf.consume(buf.len())
+                        csv_scan.pos = 0
+                        csv_scan.boundary = 0
+                    }
+                    break
+                }
+                if buf.len() > BF_MAX_RECORD { stream_err = "CSV record exceeds 64MB limit"; break }
+                let got = std.sys.Fs.read_some_max(in_fd, mut buf, BF_READ_SIZE) ?? 0
+                if got == 0 { eof = true }
+            }
+            if stream_err.len() > 0 || chunk_text.len() == 0 { break }
+            batch = csv_chunk_to_items(chunk_text, csv_headers)
+        } else if plan.in_fmt == "jsonl" {
+            let chunk_text = ""
+            while true {
+                let last_nl = std.bytes.rfind_byte(buf.view_of(), 10u8)
+                if last_nl is Option.Some(off) && off + 1 >= chunk_target {
+                    chunk_text = buf.to_str_range(0, off + 1) ?? ""
+                    buf.consume(off + 1)
+                    break
+                }
+                if eof {
+                    if buf.len() > 0 {
+                        chunk_text = buf.to_str_range(0, buf.len()) ?? ""
+                        buf.consume(buf.len())
+                    }
+                    break
+                }
+                if buf.len() > BF_MAX_RECORD { stream_err = "JSONL line exceeds 64MB limit"; break }
+                let got = std.sys.Fs.read_some_max(in_fd, mut buf, BF_READ_SIZE) ?? 0
+                if got == 0 { eof = true }
+            }
+            if stream_err.len() > 0 || chunk_text.len() == 0 { break }
+            batch = parse_jsonl_chunk(move chunk_text)
+        } else {
+            // Streaming top-level JSON array "[{...}, {...}, ...]"
+            let chunk_text = ""
+            while true {
+                bf_json_arr_scan_more(mut jarr_scan, buf, chunk_target)
+                if jarr_scan.done_arr || (jarr_scan.boundary >= chunk_target && jarr_scan.boundary > 0) {
+                    if jarr_scan.boundary > 0 {
+                        let inner = buf.to_str_range(0, jarr_scan.boundary) ?? ""
+                        chunk_text = "[$inner]"
+                    }
+                    let cons = jarr_scan.consume_end
+                    buf.consume(cons)
+                    jarr_scan.pos = if jarr_scan.pos >= cons { jarr_scan.pos - cons } else { 0 }
+                    jarr_scan.boundary = 0
+                    jarr_scan.consume_end = 0
+                    break
+                }
+                if eof {
+                    if buf.len() > 0 && jarr_scan.boundary > 0 {
+                        let inner = buf.to_str_range(0, jarr_scan.boundary) ?? ""
+                        chunk_text = "[$inner]"
+                        buf.consume(buf.len())
+                    }
+                    jarr_scan.done_arr = true
+                    break
+                }
+                if buf.len() > BF_MAX_RECORD { stream_err = "JSON array element exceeds 64MB limit"; break }
+                let got = std.sys.Fs.read_some_max(in_fd, mut buf, BF_READ_SIZE) ?? 0
+                if got == 0 { eof = true }
+            }
+            if stream_err.len() > 0 { break }
+            if chunk_text.len() > 0 {
+                let parsed = parse_json_owned(move chunk_text)
+                match parsed {
+                    Json.Arr { v } => { batch = v }
+                    _ => {}
+                }
+            }
+            if batch.len() == 0 && (jarr_scan.done_arr || eof) { break }
+        }
+
+        total_in += batch.len()
+        let out_items = apply_stream_stages(wf, plan.stage_nodes, move batch)
+
+        if plan.has_topk {
+            // Bounded Top-K accumulation: merge chunk candidates and prune whenever > 2*K.
+            for i in 0..out_items.len() { collected.push(json_clone(out_items[i])) }
+            let prune_at = if plan.limit_count < 64 { 256 } else { plan.limit_count * 2 }
+            if collected.len() > prune_at {
+                collected = prune_topk(collected, plan.sort_field, plan.sort_desc, plan.limit_count)
+            }
+            if plan.in_fmt == "json" && jarr_scan.done_arr { break }
+            continue
+        }
+
+        let emit_n = out_items.len()
+        if plan.has_limit {
+            let rem = if plan.limit_count > total_out { plan.limit_count - total_out } else { 0 }
+            if emit_n > rem { emit_n = rem }
+        }
+
+        if write_to_file {
+            if plan.out_fmt == "csv" {
+                if !wrote_header && emit_n > 0 {
+                    out_csv_headers = json_obj_headers(out_items[0])
+                    append_csv_header(mut out_buf, out_csv_headers)
+                    wrote_header = true
+                }
+                for i in 0..emit_n {
+                    for c in 0..out_csv_headers.len() {
+                        if c > 0 { out_buf.push(",") }
+                        append_csv_cell(mut out_buf, json_field_str_direct(out_items[i], out_csv_headers[c]))
+                    }
+                    out_buf.push("\n")
+                }
+            } else if plan.out_fmt == "jsonl" {
+                for i in 0..emit_n {
+                    encode_into(mut out_buf, out_items[i])
+                    out_buf.push("\n")
+                }
+            } else {
+                for i in 0..emit_n {
+                    if total_out + i > 0 { out_buf.push(",") }
+                    encode_into(mut out_buf, out_items[i])
+                }
+            }
+            if out_buf.len() >= 262144 {
+                if out_fd_opt is Option.Some(ofd) {
+                    let chunk_out = std.mem.take(mut out_buf)
+                    out_bytes += chunk_out.len()
+                    let _ = try std.sys.Fs.write_all(ofd, std.bytes.of_str(chunk_out))
+                }
+            }
+        } else {
+            for i in 0..emit_n {
+                collected.push(json_clone(out_items[i]))
+            }
+        }
+        total_out += emit_n
+        if plan.in_fmt == "json" && jarr_scan.done_arr { break }
+    }
+
+    let _ = try std.sys.Fs.close(move in_fd)
+
+    if plan.has_topk && stream_err.len() == 0 {
+        collected = prune_topk(collected, plan.sort_field, plan.sort_desc, plan.limit_count)
+        total_out = collected.len()
+        if write_to_file {
+            if plan.out_fmt == "csv" {
+                if collected.len() > 0 {
+                    out_csv_headers = json_obj_headers(collected[0])
+                    append_csv_header(mut out_buf, out_csv_headers)
+                    append_csv_rows(mut out_buf, collected, out_csv_headers)
+                }
+            } else if plan.out_fmt == "jsonl" {
+                for i in 0..collected.len() {
+                    encode_into(mut out_buf, collected[i])
+                    out_buf.push("\n")
+                }
+            } else {
+                for i in 0..collected.len() {
+                    if i > 0 { out_buf.push(",") }
+                    encode_into(mut out_buf, collected[i])
+                }
+            }
+        }
+    }
+
+    if write_to_file && plan.out_fmt == "json" { out_buf.push("]\n") }
+    match out_fd_opt {
+        Option.Some(ofd) => {
+            if out_buf.len() > 0 {
+                out_bytes += out_buf.len()
+                let _ = try std.sys.Fs.write_all(ofd, std.bytes.of_str(out_buf))
+            }
+            let _ = try std.sys.Fs.close(move ofd)
+        }
+        Option.None => {}
+    }
+
+    if stream_err.len() > 0 {
+        let res = RunResult { status: "error", output: Json.Null, logs: [], error: stream_err }
+        record_execution(wf, res)
+        return Option.Some(res)
+    }
+
+    let logs: Vec<LogEntry> = []
+    for k in 0..order.len() {
+        let nd = wf.nodes[order[k]]
+        let msg = if k == 0 { "streamed ${total_in} rows from ${plan.in_path}" }
+            else if write_to_file && k == order.len() - 1 { "streamed ${total_out} rows (${out_bytes} bytes) to ${plan.out_path}" }
+            else { "streamed (${total_out} rows out)" }
+        logs.push(LogEntry {
+            node: nd.id.clone(), name: nd.name.clone(), kind: nd.kind.clone(),
+            status: "success", message: msg, output: Json.Null,
+        })
+    }
+    let final_out = if write_to_file {
+        Json.Obj { v: [
+            Pair { k: "path", v: Json.Str { v: plan.out_path.clone() } },
+            Pair { k: "rows_in", v: Json.Num { v: total_in.to_f64() } },
+            Pair { k: "rows_out", v: Json.Num { v: total_out.to_f64() } },
+            Pair { k: "bytes", v: Json.Num { v: out_bytes.to_f64() } },
+            Pair { k: "streamed", v: Json.Bool { v: true } },
+        ] }
+    } else {
+        Json.Arr { v: collected }
+    }
+    let result = RunResult { status: "success", output: move final_out, logs, error: "" }
+    record_execution(wf, result)
+    Option.Some(result)
+}

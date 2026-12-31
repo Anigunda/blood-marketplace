@@ -1,0 +1,26 @@
+[Unit]
+Description=BloodFlow Native Edge Automation Hub (Blood Trio)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=bloodflow
+Group=bloodflow
+WorkingDirectory=/opt/bloodflow
+EnvironmentFile=/etc/bloodflow.env
+ExecStart=/opt/bloodflow/bloodflow serve 5678 --host 0.0.0.0
+Restart=always
+RestartSec=2
+
+# Lightweight resource & security hardening (fits comfortably on 512MB Pi Zero 2 W / 512MB VPS)
+MemoryMax=128M
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/opt/bloodflow/data
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

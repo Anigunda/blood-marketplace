@@ -1,0 +1,871 @@
+namespace bloodflow
+
+extern service Libc {
+    fn socket(domain: i32, ty: i32, proto: i32) -> i32 = "socket"
+    fn setsockopt(fd: i32, level: i32, name: i32, @ptr val: [u8], len: u32) -> i32 = "setsockopt"
+    fn bind(fd: i32, @ptr addr: [u8], len: u32) -> i32 = "bind"
+    fn listen(fd: i32, backlog: i32) -> i32 = "listen"
+    fn accept(fd: i32, @ptr addr: [u8], @ptr len: [u8]) -> i32 = "accept"
+    fn read(fd: i32, @ptr mut buf: [u8], count: u64) -> i64 = "read"
+    fn write(fd: i32, @ptr buf: [u8], count: u64) -> i64 = "write"
+    fn sendto(fd: i32, @ptr buf: [u8], len: u64, flags: i32, @ptr addr: [u8], addrlen: u32) -> i64 = "sendto"
+    fn close(fd: i32) -> i32 = "close"
+}
+
+pub fn print_help() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("BloodFlow 0.4.0 - workflow automation in Blood\n\nUsage:\n  bloodflow serve [port] [--host IP] [--open] [--no-auth]  Start web UI, API & /mcp (default 127.0.0.1:5678)\n  bloodflow run <workflow.json> [--input JSON]             Validate strictly & run workflow, print result JSON\n  bloodflow validate <file>                                Strictly validate workflow JSON & schema keys\n  bloodflow nodes                                          List node types + permissions\n  bloodflow templates                                      Print template workflows JSON\n  bloodflow cred set <name> [value]                        Encrypt & store credential (needs BLOODFLOW_VAULT_KEY)\n  bloodflow cred list                                      List stored credential names\n  bloodflow cred rm <name>                                 Remove stored credential\n  bloodflow --version                                      Print version\n\nSecurity & Hosting env vars:\n  BLOODFLOW_HOST=127.0.0.1                      Bind address (use 0.0.0.0 for Raspberry Pi / LAN / VM; requires auth)\n  BLOODFLOW_ALLOWED_HOSTS=host1,host2           Optional comma-separated Host allowlist (e.g. flow.example.com)\n  BLOODFLOW_TOKEN=...                           Fixed API Bearer token (default: random per run)\n  BLOODFLOW_VAULT_KEY=...                       Passphrase for AES-256-CBC encrypted credentials.enc\n  BLOODFLOW_ALLOW_EXEC=1                        Opt in to shell code & stdio mcp nodes (default: off)\n  BLOODFLOW_ALLOW_PRIVATE_NET=1                 Opt in to localhost/private-IP HTTP & Vu TV targets\n  BLOODFLOW_DATA_DIR=data                       Jail root for file node, workflows, settings & history\n")?
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } fails { std.sys.IoError, std.Malformed } {
+    provide { std.sys.Host, bloodflow.Libc } {
+        let args = std.os.args()
+        if args.len() == 0 || args[0] == "help" || args[0] == "--help" || args[0] == "-h" {
+            print_help()?
+            return 0
+        }
+        let cmd = args[0]
+        if cmd == "--version" || cmd == "-V" || cmd == "version" {
+            std.sys.Stdio.write_out("BloodFlow 0.4.0\n")?
+            return 0
+        }
+        if cmd == "serve" {
+            let port: u64 = 5678
+            let no_auth = false
+            let open_browser = false
+            let bind_host = match std.sys.Env.var("BLOODFLOW_HOST") {
+                .Some(v) => if v.trim().len() > 0 { v.trim().clone() } else { "127.0.0.1" },
+                .None => "127.0.0.1",
+            }
+            let i: u64 = 1
+            while i < args.len() {
+                if args[i] == "--no-auth" { no_auth = true }
+                else if args[i] == "--open" || args[i] == "-o" { open_browser = true }
+                else if (args[i] == "--host" || args[i] == "-H") && i + 1 < args.len() {
+                    bind_host = args[i + 1].trim().clone()
+                    i += 1
+                } else {
+                    let parsed = std.num.parse_u64(args[i]) ?? 0
+                    if parsed > 0 && parsed <= 65535 { port = parsed }
+                }
+                i += 1
+            }
+            return serve(bind_host, port.to_u16(), no_auth, open_browser)?
+        }
+        if cmd == "run" {
+            if args.len() < 2 {
+                std.sys.Stdio.eprintln("usage: bloodflow run <workflow.json> [--input '<json>']")
+                return 2
+            }
+            let trigger_in = Json.Null
+            for i in 2..args.len() {
+                if args[i] == "--input" && i + 1 < args.len() {
+                    let (inp, ierr) = parse_json_checked(args[i + 1])
+                    if ierr.len() > 0 {
+                        std.sys.Stdio.eprintln("invalid --input JSON: $ierr")
+                        return 2
+                    }
+                    trigger_in = inp
+                }
+            }
+            let text = std.sys.Fs.read_text(args[1]) ?? {
+                std.sys.Stdio.eprintln("bloodflow: cannot read ${args[1]}")
+                return 2
+            }
+            let (doc, err) = parse_json_checked(text)
+            if err.len() > 0 {
+                std.sys.Stdio.eprintln("invalid JSON: $err")
+                return 2
+            }
+            let schema_err = validate_workflow_json(doc)
+            if schema_err.len() > 0 {
+                std.sys.Stdio.eprintln("invalid workflow schema: $schema_err")
+                return 2
+            }
+            let wf = parse_workflow(doc)
+            let result = execute_workflow(wf, trigger_in)
+            std.sys.Stdio.write_out(run_result_encode(result))?
+            std.sys.Stdio.write_out("\n")?
+            return if result.status == "success" { 0 } else { 1 }
+        }
+        if cmd == "validate" {
+            if args.len() < 2 {
+                std.sys.Stdio.eprintln("usage: bloodflow validate <workflow.json>")
+                return 2
+            }
+            let text = std.sys.Fs.read_text(args[1]) ?? {
+                std.sys.Stdio.eprintln("bloodflow: cannot read ${args[1]}")
+                return 1
+            }
+            let (doc, jerr) = parse_json_checked(text)
+            if jerr.len() > 0 {
+                std.sys.Stdio.eprintln("invalid JSON: $jerr")
+                return 1
+            }
+            let serr = validate_workflow_json(doc)
+            if serr.len() > 0 {
+                std.sys.Stdio.eprintln("invalid schema: $serr")
+                return 1
+            }
+            let wf = parse_workflow(doc)
+            let err = validate_workflow(wf)
+            if err.len() > 0 {
+                std.sys.Stdio.eprintln("invalid: $err")
+                return 1
+            }
+            let perms = workflow_permissions(wf)
+            std.sys.Stdio.write_out("valid: ${wf.name} (${wf.nodes.len()} nodes, permissions: ${std.text.join(perms, ",")})\n")?
+            return 0
+        }
+        if cmd == "nodes" {
+            let kinds = ["webhook", "schedule", "http", "vutv", "if", "switch", "set", "code", "filter", "sort", "limit", "splitmerge", "file", "transform", "bloodframe", "bloodsheet", "delay", "ai", "mcp"]
+            for i in 0..kinds.len() {
+                let perms = node_permissions(kinds[i])
+                std.sys.Stdio.write_out("${kinds[i]}\tneeds { ${std.text.join(perms, ", ")} }\n")?
+            }
+            return 0
+        }
+        if cmd == "templates" {
+            std.sys.Stdio.write_out(templates_json())?
+            std.sys.Stdio.write_out("\n")?
+            return 0
+        }
+        if cmd == "cred" {
+            return cred_cli(args)?
+        }
+        print_help()?
+        2
+    }
+}
+
+pub fn cred_cli(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
+    if args.len() < 2 {
+        std.sys.Stdio.write_out("usage: bloodflow cred <set|list|rm> ...\n")?
+        return 2
+    }
+    let sub = args[1]
+    if sub == "list" {
+        let (ok, vault, verr) = read_vault_checked()
+        if !ok {
+            std.sys.Stdio.eprintln("error: $verr")
+            return 1
+        }
+        match vault {
+            Json.Obj { v } => {
+                for i in 0..v.len() {
+                    std.sys.Stdio.write_out("${v[i].k}\n")?
+                }
+            }
+            _ => {}
+        }
+        return 0
+    }
+    if sub == "set" {
+        if args.len() < 3 {
+            std.sys.Stdio.eprintln("usage: BLOODFLOW_VAULT_KEY=... bloodflow cred set <name> [value]")
+            return 2
+        }
+        let name = args[2]
+        let val = if args.len() > 3 { args[3].clone() } else {
+            match std.sys.Env.var("BLOODFLOW_CRED_VALUE") {
+                .Some(v) => v.clone(),
+                .None => "",
+            }
+        }
+        if val.len() == 0 {
+            std.sys.Stdio.eprintln("provide value as arg or BLOODFLOW_CRED_VALUE env var")
+            return 2
+        }
+        let (ok, vault, verr) = read_vault_checked()
+        if !ok {
+            std.sys.Stdio.eprintln("error: $verr (refusing to overwrite existing vault)")
+            return 1
+        }
+        let next = json_set(vault, name, Json.Str { v: val })
+        let err = write_vault_json(next)
+        if err.len() > 0 {
+            std.sys.Stdio.eprintln("error: $err")
+            return 1
+        }
+        std.sys.Stdio.write_out("stored encrypted credential: $name\n")?
+        return 0
+    }
+    if sub == "rm" {
+        if args.len() < 3 { return 2 }
+        let name = args[2]
+        let (ok, vault, verr) = read_vault_checked()
+        if !ok {
+            std.sys.Stdio.eprintln("error: $verr (refusing to overwrite existing vault)")
+            return 1
+        }
+        let kept: Vec<Pair> = []
+        match vault {
+            Json.Obj { v } => {
+                for i in 0..v.len() {
+                    if v[i].k != name { kept.push(Pair { k: v[i].k.clone(), v: json_clone(v[i].v) }) }
+                }
+            }
+            _ => {}
+        }
+        let err = write_vault_json(Json.Obj { v: kept })
+        if err.len() > 0 {
+            std.sys.Stdio.eprintln("error: $err")
+            return 1
+        }
+        std.sys.Stdio.write_out("removed credential: $name\n")?
+        return 0
+    }
+    std.sys.Stdio.write_out("unknown cred subcommand: $sub\n")?
+    2
+}
+
+pub fn hex_encode(data: [u8]) -> str {
+    let hex = "0123456789abcdef"
+    let out = ""
+    for i in 0..data.len() {
+        let b = data[i].to_u64()
+        out.push(hex[b / 16..b / 16 + 1])
+        out.push(hex[b % 16..b % 16 + 1])
+    }
+    out
+}
+
+pub fn ct_eq(a: str, b: str) -> bool {
+    if a.len() != b.len() { return false }
+    let diff: u8 = 0u8
+    for i in 0..a.len() { diff = diff | (a.byte(i) ^ b.byte(i)) }
+    diff == 0u8
+}
+
+pub fn resolve_auth_token(no_auth: bool) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    if no_auth { return Option.Some("") }
+    match std.sys.Env.var("BLOODFLOW_TOKEN") {
+        .Some(v) => if v.trim().len() > 0 { return Option.Some(v.trim().clone()) },
+        .None => {}
+    }
+    let opened = try std.sys.Fs.open("/dev/urandom", std.sys.OpenHow.Read)
+    match opened {
+        .Ok(fd) => {
+            let buf = std.bytes.Bytes.with_capacity(16)
+            let n = std.sys.Fs.read_some_max(fd, mut buf, 16) ?? 0
+            let _ = try std.sys.Fs.close(move fd)
+            if n >= 16 {
+                return Option.Some(hex_encode(buf.view_of()[0..16]))
+            }
+        }
+        .Err(_) => {}
+    }
+    Option.None
+}
+
+pub fn write_all_str(fd: i32, s: str) needs { bloodflow.Libc } {
+    let bytes = std.bytes.of_str(s)
+    let off: u64 = 0
+    while off < bytes.len() {
+        let n = Libc.write(fd, bytes[off..bytes.len()], bytes.len() - off)
+        if n <= 0 { return }
+        off += n.to_u64()
+    }
+}
+
+fn parse_bind_ipv4(host: str) -> Vec<u8> {
+    let h = host.trim()
+    if h == "localhost" { return [127u8, 0u8, 0u8, 1u8] }
+    let parts = h.split(".")
+    if parts.len() != 4 { return [] }
+    let out: Vec<u8> = []
+    for i in 0..4 {
+        let v = std.num.parse_u64(parts[i]) ?? 999
+        if v > 255 { return [] }
+        out.push(v.to_u8())
+    }
+    out
+}
+
+pub fn serve(bind_host: str, port: u16, no_auth: bool, open_browser: bool) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, bloodflow.Libc } fails { std.sys.IoError } {
+    let oct = parse_bind_ipv4(bind_host)
+    if oct.len() != 4 {
+        std.sys.Stdio.eprintln("bloodflow: invalid --host \"$bind_host\" (use IPv4 like 127.0.0.1 or 0.0.0.0)")
+        return 2
+    }
+    let is_loopback = oct[0] == 127u8
+    if !is_loopback && no_auth {
+        std.sys.Stdio.eprintln("bloodflow: refusing --no-auth when binding to $bind_host (Bearer auth is mandatory on LAN/WAN)")
+        return 2
+    }
+    let fd = Libc.socket(2, 1, 0)
+    if fd < 0 {
+        std.sys.Stdio.write_out("socket failed\n")?
+        return 1
+    }
+    let one: Vec<u8> = [1, 0, 0, 0]
+    // SO_REUSEADDR: Linux (SOL_SOCKET=1, opt=2) and macOS (SOL_SOCKET=65535, opt=4)
+    let _ = Libc.setsockopt(fd, 1, 2, one, 4)
+    let _ = Libc.setsockopt(fd, 65535, 4, one, 4)
+    // TCP_NODELAY (IPPROTO_TCP=6, opt=1 on both Linux & macOS)
+    let _ = Libc.setsockopt(fd, 6, 1, one, 4)
+    // Dual sockaddr_in: Linux ([AF_INET=2, 0, ...]) then macOS/BSD ([sin_len=16, AF_INET=2, ...])
+    let hi = (port / 256).to_u8()
+    let lo = (port % 256).to_u8()
+    let addr_linux: Vec<u8> = [2, 0, hi, lo, oct[0], oct[1], oct[2], oct[3], 0, 0, 0, 0, 0, 0, 0, 0]
+    let addr_darwin: Vec<u8> = [16, 2, hi, lo, oct[0], oct[1], oct[2], oct[3], 0, 0, 0, 0, 0, 0, 0, 0]
+    if Libc.bind(fd, addr_linux, 16) < 0 {
+        if Libc.bind(fd, addr_darwin, 16) < 0 {
+            std.sys.Stdio.write_out("bind failed on $bind_host:$port\n")?
+            let _ = Libc.close(fd)
+            return 1
+        }
+    }
+    if Libc.listen(fd, 64) < 0 {
+        std.sys.Stdio.write_out("listen failed\n")?
+        let _ = Libc.close(fd)
+        return 1
+    }
+    let token = match resolve_auth_token(no_auth) {
+        Option.Some(t) => t,
+        Option.None => {
+            std.sys.Stdio.eprintln("bloodflow: failed to read /dev/urandom; refusing to start with weak token")
+            let _ = Libc.close(fd)
+            return 1
+        }
+    }
+    let disp_host = if bind_host == "0.0.0.0" { "127.0.0.1" } else { bind_host.clone() }
+    let url = if token.len() > 0 { "http://$disp_host:$port/#token=$token" } else { "http://$disp_host:$port" }
+    if token.len() > 0 {
+        std.sys.Stdio.write_out("BloodFlow serving $url (bound $bind_host:$port)\n")?
+        std.sys.Stdio.write_out("API auth: Authorization: Bearer $token\n")?
+        std.sys.Stdio.write_out("MCP endpoint: POST http://$disp_host:$port/mcp\n")?
+    } else {
+        std.sys.Stdio.write_out("BloodFlow serving $url (auth disabled via --no-auth)\n")?
+    }
+    if open_browser {
+        let _ = run_capture(["sh", "-c", "(open \"$$1\" || xdg-open \"$$1\") >/dev/null 2>&1 &", "_", url])
+    }
+    let lan_mode = !is_loopback
+    let buf: Vec<u8> = Vec.filled<u8>(8192, 0)
+    // 10s struct timeval (16 bytes LE on both 64-bit Linux & 64-bit macOS)
+    let tv: Vec<u8> = [10, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    loop {
+        let peer: Vec<u8> = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+        let peer_len: Vec<u8> = [16, 0, 0, 0]
+        let client = Libc.accept(fd, peer, peer_len)
+        if client < 0 { continue }
+        // Prevent SIGPIPE crash on client disconnect (macOS SO_NOSIGPIPE) + socket timeouts
+        let _ = Libc.setsockopt(client, 65535, 4130, one, 4)
+        let _ = Libc.setsockopt(client, 1, 20, tv, 16)
+        let _ = Libc.setsockopt(client, 1, 21, tv, 16)
+        let _ = Libc.setsockopt(client, 65535, 4102, tv, 16)
+        let _ = Libc.setsockopt(client, 65535, 4101, tv, 16)
+        handle_client(client, mut buf, token, port, lan_mode)
+        let _ = Libc.close(client)
+        if fd < 0 { break }
+    }
+    0
+}
+
+fn bf_find_hdr_end(buf: [u8]) -> Option<(u64, u64)> {
+    if buf.len() < 2 { return Option.None }
+    for i in 0..buf.len() {
+        if i + 3 < buf.len() && buf[i] == 13 && buf[i + 1] == 10 && buf[i + 2] == 13 && buf[i + 3] == 10 {
+            return Option.Some((i, 4))
+        }
+        if i + 1 < buf.len() && buf[i] == 10 && buf[i + 1] == 10 {
+            return Option.Some((i, 2))
+        }
+    }
+    Option.None
+}
+
+pub fn handle_client(client: i32, mut buf: Vec<u8>, token: str, port: u16, lan_mode: bool) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, bloodflow.Libc } {
+    // O(n) single-pass header/body framing with 30s total request deadline against slowloris.
+    let start_ms = std.sys.Clock.now() / 1000000
+    let raw = std.bytes.Bytes.new()
+    let hdr_end: u64 = 0
+    let sep_len: u64 = 0
+    let have_hdr = false
+    let content_len: u64 = 0
+    let too_large = false
+    let bad_framing = false
+    loop {
+        let now_ms = std.sys.Clock.now() / 1000000
+        if now_ms > start_ms + 30000 { break }
+        let n = Libc.read(client, mut buf, 8192)
+        if n <= 0 { break }
+        let nu = n.to_u64()
+        if raw.len() + nu > 1064960 {
+            too_large = true
+            break
+        }
+        raw.push_bytes(buf[0..nu])
+        if !have_hdr {
+            let found = bf_find_hdr_end(raw.view_of())
+            if found is Option.Some(pair) {
+                have_hdr = true
+                hdr_end = pair.0
+                sep_len = pair.1
+                let hdr_text = raw.to_str_range(0, hdr_end) ?? ""
+                if header_value(hdr_text, "transfer-encoding").len() > 0 {
+                    bad_framing = true
+                    break
+                }
+                let cl_s = header_value(hdr_text, "content-length")
+                if cl_s.len() > 0 {
+                    let cl = std.num.parse_u64(cl_s) ?? 18446744073709551615
+                    if cl == 18446744073709551615 {
+                        bad_framing = true
+                        break
+                    }
+                    content_len = cl
+                }
+                if content_len > 1048576 {
+                    too_large = true
+                    break
+                }
+            } else if raw.len() > 16384 {
+                too_large = true
+                break
+            }
+        }
+        if have_hdr && raw.len() >= hdr_end + sep_len + content_len { break }
+    }
+    if raw.len() == 0 { return }
+    let (status, content_type, body) = if too_large {
+        (413u64, "application/json", "{\"error\":\"payload too large (max 1MB)\"}")
+    } else if bad_framing {
+        (400u64, "application/json", "{\"error\":\"unsupported transfer-encoding or invalid content-length\"}")
+    } else if !have_hdr || raw.len() < hdr_end + sep_len + content_len {
+        return
+    } else {
+        let headers = raw.to_str_range(0, hdr_end) ?? ""
+        let req_body = if content_len > 0 {
+            raw.to_str_range(hdr_end + sep_len, hdr_end + sep_len + content_len) ?? ""
+        } else { "" }
+        if headers.len() == 0 { (400u64, "application/json", "{\"error\":\"invalid UTF-8 request\"}") }
+        else { route_parsed(headers, req_body, token, port, lan_mode) }
+    }
+    let reason = if status == 200 { "OK" }
+        else if status == 202 { "Accepted" }
+        else if status == 400 { "Bad Request" }
+        else if status == 401 { "Unauthorized" }
+        else if status == 403 { "Forbidden" }
+        else if status == 405 { "Method Not Allowed" }
+        else if status == 413 { "Payload Too Large" }
+        else if status == 415 { "Unsupported Media Type" }
+        else { "Not Found" }
+    let extra_hdr = if status == 405 { "Allow: POST, DELETE\r\n" } else { "" }
+    // No Access-Control-Allow-Origin: * (prevents cross-origin browser->localhost RCE).
+    let header = "HTTP/1.1 $status $reason\r\nContent-Type: $content_type\r\nContent-Length: ${body.len()}\r\n${extra_hdr}Connection: close\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nContent-Security-Policy: default-src 'self'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'\r\n\r\n"
+    write_all_str(client, header)
+    write_all_str(client, body)
+}
+
+pub fn request_complete(request: str) -> bool {
+    let header_end = request.find("\r\n\r\n") ?? 0
+    let sep: u64 = 4
+    if header_end == 0 {
+        header_end = request.find("\n\n") ?? 0
+        sep = 2
+    }
+    if header_end == 0 { return false }
+    let need = header_end + sep + content_length(request[0..header_end])
+    request.len() >= need
+}
+
+pub fn header_value(headers: str, want_lower: str) -> str {
+    let lines = headers.lines()
+    for i in 1..lines.len() {
+        let line = lines[i].trim()
+        let colon = line.find(":") ?? 0
+        if colon > 0 && ascii_lower(line[0..colon].trim()) == want_lower {
+            return line[colon + 1..line.len()].trim().clone()
+        }
+    }
+    ""
+}
+
+pub fn content_length(headers: str) -> u64 {
+    let v = header_value(headers, "content-length")
+    if v.len() == 0 { return 0 }
+    std.num.parse_u64(v) ?? 0
+}
+
+fn strip_host_port(h: str) -> str {
+    if h.starts_with("[") {
+        let rb = h.find("]") ?? h.len()
+        return h[0..if rb < h.len() { rb + 1 } else { h.len() }].clone()
+    }
+    let col = h.find(":") ?? h.len()
+    h[0..col].clone()
+}
+
+fn is_safe_host_chars(h: str) -> bool {
+    if h.len() == 0 || h.len() > 128 { return false }
+    for i in 0..h.len() {
+        let c = h.byte(i)
+        let ok = (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 46 || c == 45 || c == 58 || c == 91 || c == 93
+        if !ok { return false }
+    }
+    true
+}
+
+pub fn valid_host_header(headers: str, port: u16, lan_mode: bool) -> bool needs { std.sys.Env } {
+    let h = ascii_lower(header_value(headers, "host"))
+    if !is_safe_host_chars(h) { return false }
+    if h == "127.0.0.1:$port" || h == "localhost:$port" || h == "127.0.0.1" || h == "localhost" || h == "[::1]:$port" || h == "[::1]" {
+        return true
+    }
+    let bare = strip_host_port(h)
+    let allow_env = match std.sys.Env.var("BLOODFLOW_ALLOWED_HOSTS") {
+        .Some(v) => v.trim().clone(),
+        .None => "",
+    }
+    if allow_env.len() > 0 {
+        let parts = allow_env.split(",")
+        for i in 0..parts.len() {
+            let item = ascii_lower(parts[i].trim())
+            if item.len() > 0 && (item == h || item == bare) { return true }
+        }
+        return false
+    }
+    lan_mode
+}
+
+pub fn valid_origin_header(headers: str, lan_mode: bool) -> bool needs { std.sys.Env } {
+    let sfs = ascii_lower(header_value(headers, "sec-fetch-site"))
+    if sfs == "cross-site" { return false }
+    let orig = ascii_lower(header_value(headers, "origin"))
+    if orig.len() == 0 { return true }
+    if orig.starts_with("http://127.0.0.1") || orig.starts_with("http://localhost") || orig.starts_with("http://[::1]") {
+        return true
+    }
+    let allow_env = match std.sys.Env.var("BLOODFLOW_ALLOWED_HOSTS") {
+        .Some(v) => v.trim().clone(),
+        .None => "",
+    }
+    if lan_mode || allow_env.len() > 0 {
+        let host = ascii_lower(header_value(headers, "host"))
+        if host.len() > 0 && (orig == "http://$host" || orig == "https://$host") {
+            return true
+        }
+    }
+    false
+}
+
+pub fn is_json_ct(ct: str) -> bool {
+    let semi = ct.find(";") ?? ct.len()
+    ascii_lower(ct[0..semi].trim()) == "application/json"
+}
+
+pub fn authorized(headers: str, token: str) -> bool {
+    if token.len() == 0 { return true }
+    let auth = header_value(headers, "authorization")
+    if ct_eq(auth, "Bearer $token") { return true }
+    let alt = header_value(headers, "x-bloodflow-token")
+    ct_eq(alt, token)
+}
+
+pub fn safe_webhook_name(name: str) -> bool {
+    if name.len() == 0 || name.len() > 64 { return false }
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        let ok = (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 45 || c == 95
+        if !ok { return false }
+    }
+    true
+}
+
+fn json_err_body(status_field: str, msg: str) -> str {
+    let out = if status_field.len() > 0 { "{\"status\":\"$status_field\",\"error\":" } else { "{\"error\":" }
+    json_escape_into(mut out, msg)
+    out.push("}")
+    out
+}
+
+pub fn route(request: str, token: str, port: u16) -> (u64, str, str) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, bloodflow.Libc } {
+    let header_end = request.find("\r\n\r\n") ?? (request.find("\n\n") ?? request.len())
+    let headers = request[0..header_end].clone()
+    let body = request_body(request)
+    route_parsed(headers, body, token, port, false)
+}
+
+// Returns (status, content-type, body).
+pub fn route_parsed(headers: str, body: str, token: str, port: u16, lan_mode: bool) -> (u64, str, str) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, bloodflow.Libc } {
+    if !valid_host_header(headers, port, lan_mode) {
+        return (403, "application/json", "{\"error\":\"forbidden host header\"}")
+    }
+    let line_end = headers.find("\n") ?? headers.len()
+    let first = headers[0..line_end].trim()
+    let sp1 = first.find(" ") ?? 0
+    if sp1 == 0 { return (400, "text/plain", "bad request") }
+    let rest = first[sp1 + 1..first.len()]
+    let sp2 = rest.find(" ") ?? rest.len()
+    let method = first[0..sp1]
+    let raw_path = rest[0..sp2]
+    let q = raw_path.find("?") ?? raw_path.len()
+    let path = raw_path[0..q]
+    if method == "GET" && (path == "/" || path == "/index.html") {
+        return (200, "text/html; charset=utf-8", ui_html())
+    }
+    if method == "GET" && path == "/api/health" {
+        let req_auth = if token.len() > 0 { "true" } else { "false" }
+        return (200, "application/json", "{\"status\":\"ok\",\"app\":\"BloodFlow\",\"version\":\"0.4.0\",\"authRequired\":$req_auth}")
+    }
+    if !authorized(headers, token) {
+        return (401, "application/json", "{\"error\":\"unauthorized (provide Authorization: Bearer <token>)\"}")
+    }
+    if method == "POST" || method == "DELETE" || method == "PUT" {
+        if !valid_origin_header(headers, lan_mode) {
+            return (403, "application/json", "{\"error\":\"cross-origin request blocked\"}")
+        }
+    }
+    // Built-in Streamable HTTP MCP JSON-RPC 2.0 server for Muse / Claude / OpenCode / AI agents
+    if path == "/mcp" {
+        if method == "GET" {
+            return (405, "application/json", "{\"error\":\"SSE stream not offered; send MCP JSON-RPC 2.0 requests via POST /mcp\"}")
+        }
+        if method == "DELETE" {
+            return (200, "application/json", "{\"ok\":true}")
+        }
+        if method == "POST" {
+            if !is_json_ct(header_value(headers, "content-type")) {
+                return (415, "application/json", "{\"error\":\"Content-Type must be application/json\"}")
+            }
+            let (st, resp_body) = handle_mcp_http(body)
+            return (st, "application/json", resp_body)
+        }
+        return (405, "application/json", "{\"error\":\"method not allowed; use POST /mcp\"}")
+    }
+    if method == "GET" && path == "/api/templates" {
+        return (200, "application/json", templates_json())
+    }
+    if method == "GET" && path == "/api/nodes" {
+        return (200, "application/json", nodes_json())
+    }
+    if method == "GET" && path == "/api/executions" {
+        let dir = data_dir()
+        let text = std.sys.Fs.read_text("$dir/executions.jsonl") ?? ""
+        let rows = text.lines()
+        let start = if rows.len() > 100 { rows.len() - 100 } else { 0 }
+        let items: Vec<Json> = []
+        for i in start..rows.len() {
+            if rows[i].trim().len() > 0 { items.push(parse_json(rows[i])) }
+        }
+        return (200, "application/json", json_encode(Json.Obj { v: [Pair { k: "executions", v: Json.Arr { v: items } }] }))
+    }
+    // Settings & Environment Variables API: GET|POST /api/settings
+    if path == "/api/settings" {
+        if method == "GET" {
+            return (200, "application/json", json_encode(public_settings_json(token.len() > 0)))
+        }
+        if method == "POST" {
+            if !is_json_ct(header_value(headers, "content-type")) {
+                return (415, "application/json", "{\"error\":\"Content-Type must be application/json\"}")
+            }
+            let (doc, jerr) = parse_json_checked(body)
+            if jerr.len() > 0 { return (400, "application/json", json_err_body("", "invalid JSON: $jerr")) }
+            let (ok_s, serr) = update_settings_from_json(doc)
+            if !ok_s { return (400, "application/json", json_err_body("", serr)) }
+            return (200, "application/json", json_encode(public_settings_json(token.len() > 0)))
+        }
+    }
+    // Folders persistence API: GET|POST /api/folders
+    if path == "/api/folders" {
+        let fpath = "${data_dir()}/folders.json"
+        if method == "GET" {
+            let txt = std.sys.Fs.read_text(fpath) ?? ""
+            if txt.trim().len() == 0 { return (200, "application/json", "{\"folders\":[]}") }
+            return (200, "application/json", txt)
+        }
+        if method == "POST" {
+            if !is_json_ct(header_value(headers, "content-type")) {
+                return (415, "application/json", "{\"error\":\"Content-Type must be application/json\"}")
+            }
+            let (doc, jerr) = parse_json_checked(body)
+            if jerr.len() > 0 { return (400, "application/json", json_err_body("", "invalid JSON: $jerr")) }
+            let clean: Vec<Json> = []
+            match json_get(doc, "folders") {
+                Json.Arr { v } => {
+                    for i in 0..v.len() {
+                        let nm = json_str(v[i], "").trim().clone()
+                        if nm.len() > 0 && nm.len() <= 48 && !nm.contains("/") && !nm.contains("\\") {
+                            clean.push(Json.Str { v: nm })
+                        }
+                    }
+                }
+                _ => return (400, "application/json", "{\"error\":\"folders must be an array\"}"),
+            }
+            let out_doc = Json.Obj { v: [Pair { k: "folders", v: Json.Arr { v: clean } }] }
+            std.sys.Fs.make_dir_all(data_dir()) ?? ()
+            if !write_file_fast(fpath, json_encode(out_doc)) {
+                return (500, "application/json", "{\"error\":\"failed to save folders\"}")
+            }
+            return (200, "application/json", json_encode(out_doc))
+        }
+    }
+    // Saved workflow persistence API: GET /api/workflows, GET|POST|DELETE /api/workflows/<name>
+    if method == "GET" && path == "/api/workflows" {
+        let dir = "${data_dir()}/workflows"
+        let (ok, stdout, _err) = run_capture(["sh", "-c", "ls -1 \"$$1\" 2>/dev/null || true", "_", dir.clone()])
+        let items: Vec<Json> = []
+        let rich: Vec<Json> = []
+        if ok {
+            let lines = stdout.lines()
+            for i in 0..lines.len() {
+                let f = lines[i].trim()
+                if f.ends_with(".json") && f.len() > 5 {
+                    let nm = f[0..f.len() - 5].clone()
+                    if safe_webhook_name(nm) {
+                        items.push(Json.Str { v: nm.clone() })
+                        let raw = std.sys.Fs.read_text("$dir/$nm.json") ?? ""
+                        let (doc, perr) = parse_json_checked(raw)
+                        if perr.len() == 0 {
+                            let wf = parse_workflow(doc)
+                            let perms = workflow_permissions(wf)
+                            let pjson: Vec<Json> = []
+                            for pi in 0..perms.len() { pjson.push(Json.Str { v: perms[pi].clone() }) }
+                            let tjson: Vec<Json> = []
+                            for ni in 0..wf.nodes.len() { tjson.push(Json.Str { v: wf.nodes[ni].kind.clone() }) }
+                            rich.push(Json.Obj { v: [
+                                Pair { k: "slug", v: Json.Str { v: nm } },
+                                Pair { k: "name", v: Json.Str { v: json_get_str(doc, "name", wf.name) } },
+                                Pair { k: "folder", v: Json.Str { v: json_get_str(doc, "folder", "") } },
+                                Pair { k: "description", v: Json.Str { v: json_get_str(doc, "description", "") } },
+                                Pair { k: "nodeCount", v: Json.Num { v: wf.nodes.len().to_f64() } },
+                                Pair { k: "edgeCount", v: Json.Num { v: wf.edges.len().to_f64() } },
+                                Pair { k: "permissions", v: Json.Arr { v: pjson } },
+                                Pair { k: "types", v: Json.Arr { v: tjson } },
+                            ] })
+                        }
+                    }
+                }
+            }
+        }
+        let ftxt = std.sys.Fs.read_text("${data_dir()}/folders.json") ?? ""
+        let fdoc = if ftxt.trim().len() > 0 { parse_json(ftxt) } else { Json.Obj { v: [] } }
+        let folders = match json_get(fdoc, "folders") {
+            Json.Arr { v } => Json.Arr { v },
+            _ => Json.Arr { v: [] },
+        }
+        return (200, "application/json", json_encode(Json.Obj { v: [
+            Pair { k: "workflows", v: Json.Arr { v: items } },
+            Pair { k: "items", v: Json.Arr { v: rich } },
+            Pair { k: "folders", v: folders },
+        ] }))
+    }
+    if path.starts_with("/api/workflows/") {
+        let tail = path[15..path.len()].clone()
+        // 1-call saved workflow trigger: POST /api/workflows/<slug>/run
+        if method == "POST" && tail.ends_with("/run") && tail.len() > 4 {
+            let slug = tail[0..tail.len() - 4].clone()
+            let trigger_in = Json.Null
+            if body.trim().len() > 0 {
+                if !is_json_ct(header_value(headers, "content-type")) {
+                    return (415, "application/json", "{\"error\":\"Content-Type must be application/json\"}")
+                }
+                let (pdoc, perr) = parse_json_checked(body)
+                if perr.len() > 0 {
+                    return (400, "application/json", json_err_body("error", "invalid JSON input: $perr"))
+                }
+                trigger_in = pdoc
+            }
+            let (st, res_body) = run_saved_workflow_by_slug(slug, trigger_in)
+            return (st, "application/json", res_body)
+        }
+        let name = tail
+        if !safe_webhook_name(name) {
+            return (400, "application/json", "{\"error\":\"invalid workflow name (use letters, digits, - or _)\"}")
+        }
+        let wf_dir = "${data_dir()}/workflows"
+        let wf_path = "$wf_dir/$name.json"
+        if method == "GET" {
+            let txt = std.sys.Fs.read_text(wf_path) ?? ""
+            if txt.len() == 0 { return (404, "application/json", "{\"error\":\"workflow not found\"}") }
+            return (200, "application/json", txt)
+        }
+        if method == "POST" {
+            if !is_json_ct(header_value(headers, "content-type")) {
+                return (415, "application/json", "{\"error\":\"Content-Type must be application/json\"}")
+            }
+            let (doc, jerr) = parse_json_checked(body)
+            if jerr.len() > 0 { return (400, "application/json", json_err_body("", "invalid JSON: $jerr")) }
+            let serr = validate_workflow_json(doc)
+            if serr.len() > 0 { return (400, "application/json", json_err_body("", serr)) }
+            std.sys.Fs.make_dir_all(wf_dir) ?? ()
+            if !write_file_fast(wf_path, json_encode(doc)) {
+                return (500, "application/json", "{\"error\":\"failed to save workflow\"}")
+            }
+            return (200, "application/json", "{\"saved\":true,\"name\":\"$name\"}")
+        }
+        if method == "DELETE" {
+            let _ = run_capture(["rm", "-f", wf_path])
+            return (200, "application/json", "{\"deleted\":true,\"name\":\"$name\"}")
+        }
+    }
+    if method == "POST" && path == "/api/run" {
+        if !is_json_ct(header_value(headers, "content-type")) {
+            return (415, "application/json", "{\"error\":\"Content-Type must be application/json\"}")
+        }
+        let (doc, err) = parse_json_checked(body)
+        if err.len() > 0 {
+            return (400, "application/json", json_err_body("error", "invalid JSON: $err"))
+        }
+        let serr = validate_workflow_json(doc)
+        if serr.len() > 0 {
+            return (400, "application/json", json_err_body("error", serr))
+        }
+        let wf = parse_workflow(doc)
+        let trigger = json_get(doc, "input")
+        let result = execute_workflow(wf, trigger)
+        return (200, "application/json", run_result_encode(result))
+    }
+    if method == "POST" && path.starts_with("/webhook/") {
+        if !is_json_ct(header_value(headers, "content-type")) {
+            return (415, "application/json", "{\"error\":\"Content-Type must be application/json\"}")
+        }
+        let name = path[9..path.len()]
+        if !safe_webhook_name(name) {
+            return (400, "application/json", "{\"error\":\"invalid webhook name\"}")
+        }
+        let (payload, perr) = parse_json_checked(if body.trim().len() == 0 { "{}" } else { body })
+        if perr.len() > 0 {
+            return (400, "application/json", "{\"error\":\"invalid JSON webhook payload\"}")
+        }
+        // If a workflow file exists at <data_dir>/webhooks/<name>.json, run it with payload;
+        // fail cleanly if that saved workflow is invalid instead of silently echoing.
+        let dir = data_dir()
+        let saved_path = "$dir/webhooks/$name.json"
+        if std.sys.Fs.exists(saved_path) ?? false {
+            let saved_text = std.sys.Fs.read_text(saved_path) ?? ""
+            let (sdoc, serr) = parse_json_checked(saved_text)
+            if serr.len() > 0 {
+                return (500, "application/json", json_err_body("error", "invalid saved webhook workflow: $serr"))
+            }
+            let verr = validate_workflow_json(sdoc)
+            if verr.len() > 0 {
+                return (500, "application/json", json_err_body("error", "invalid saved webhook workflow: $verr"))
+            }
+            let result = execute_workflow(parse_workflow(sdoc), payload)
+            return (200, "application/json", run_result_encode(result))
+        }
+        let wf_doc = Json.Obj { v: [
+            Pair { k: "name", v: Json.Str { v: "webhook-$name" } },
+            Pair { k: "nodes", v: Json.Arr { v: [Json.Obj { v: [Pair { k: "id", v: Json.Str { v: "hook" } }, Pair { k: "type", v: Json.Str { v: "webhook" } }, Pair { k: "params", v: Json.Obj { v: [Pair { k: "payload", v: payload }] } }] }] } },
+            Pair { k: "edges", v: Json.Arr { v: [] } },
+        ] }
+        let result = execute_workflow(parse_workflow(wf_doc), Json.Null)
+        return (200, "application/json", run_result_encode(result))
+    }
+    (404, "application/json", "{\"error\":\"not found\"}")
+}
+
+pub fn request_body(request: str) -> str {
+    let idx = request.find("\r\n\r\n") ?? 0
+    if idx > 0 { return request[idx + 4..request.len()].clone() }
+    let idx2 = request.find("\n\n") ?? 0
+    if idx2 > 0 { return request[idx2 + 2..request.len()].clone() }
+    ""
+}
+
+// Prebuilt literal: matches node_permissions() (mcp includes exec + net).
+pub fn nodes_json() -> str {
+    "{\"nodes\":[{\"type\":\"webhook\",\"permissions\":[\"net\"]},{\"type\":\"schedule\",\"permissions\":[\"time\"]},{\"type\":\"http\",\"permissions\":[\"net\"]},{\"type\":\"vutv\",\"permissions\":[\"net\"]},{\"type\":\"if\",\"permissions\":[]},{\"type\":\"switch\",\"permissions\":[]},{\"type\":\"set\",\"permissions\":[]},{\"type\":\"code\",\"permissions\":[\"exec\"]},{\"type\":\"filter\",\"permissions\":[]},{\"type\":\"sort\",\"permissions\":[]},{\"type\":\"limit\",\"permissions\":[]},{\"type\":\"splitmerge\",\"permissions\":[]},{\"type\":\"file\",\"permissions\":[\"fs\"]},{\"type\":\"transform\",\"permissions\":[]},{\"type\":\"bloodframe\",\"permissions\":[\"fs\"]},{\"type\":\"bloodsheet\",\"permissions\":[\"fs\"]},{\"type\":\"delay\",\"permissions\":[\"time\"]},{\"type\":\"ai\",\"permissions\":[\"net\"]},{\"type\":\"mcp\",\"permissions\":[\"exec\",\"net\"]}]}"
+}

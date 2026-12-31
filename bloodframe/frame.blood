@@ -1,0 +1,1232 @@
+namespace bloodframe
+
+// BloodFrame core: columnar DataFrame in Blood 0.0.25.
+// Storage is column-major: Vec<Column>, each Column owns Vec<str> values
+// plus a null bitmap (Vec<bool>). Types are inferred per column
+// (int / float / bool / date / str); numeric ops parse on demand so
+// messy input (currency, commas, %) cleans up via clean ops first.
+// CSV parser snapshot-adapted from BloodSheet csv.blood (2026-12-29)
+// so BloodFrame does not depend on concurrently-edited BloodSheet files.
+
+@derive(Show)
+pub enum FrameError {
+    Parse { at: u64, msg: str },
+    NoColumn { name: str },
+    BadOp { msg: str },
+}
+
+pub struct Column {
+    name: str,
+    vals: Vec<str>,
+    nulls: Vec<bool>,
+    // Typed numeric cache, built lazily by ensure_typed() and reused by
+    // filter/sort/groupby/agg so numbers are parsed once, not per op.
+    // num_ok[r]=false means vals[r] is null or not numeric.
+    nums: Vec<f64>,
+    ints: Vec<i64>,
+    num_ok: Vec<bool>,
+    typed: bool,
+    all_int: bool,
+    // count of num_ok rows, cached so filter/sort need no extra scan.
+    // ints is only materialised while all_int holds (len==nrows or 0):
+    // a float column pays no i64 vector.
+    num_count: u64,
+}
+
+pub struct DataFrame {
+    cols: Vec<Column>,
+}
+
+pub fn DataFrame.new() -> DataFrame { DataFrame { cols: [] } }
+
+pub fn DataFrame.nrows(df: DataFrame) -> u64 {
+    if df.cols.len() == 0 { return 0 }
+    df.cols[0].vals.len()
+}
+
+pub fn DataFrame.ncols(df: DataFrame) -> u64 { df.cols.len() }
+
+pub fn DataFrame.col_index(df: DataFrame, name: str) -> Option<u64> {
+    let want = lower(name.trim())
+    for i in 0..df.cols.len() {
+        if lower(df.cols[i].name) == want { return Option.Some(i) }
+    }
+    Option.None
+}
+
+pub fn DataFrame.require_col(df: DataFrame, name: str) -> u64 fails { FrameError } {
+    let idx = df.col_index(name)
+    if idx is Option.Some(i) { return i }
+    fail FrameError.NoColumn { name: name.clone() }
+}
+
+pub fn DataFrame.add_col(mut df: DataFrame, name: str, move vals: Vec<str>, move nulls: Vec<bool>) {
+    df.cols.push(move Column {
+        name: name.clone(), vals: move vals, nulls: move nulls,
+        nums: [], ints: [], num_ok: [], typed: false, all_int: false, num_count: 0,
+    })
+}
+
+/// Build the typed i64/f64 vectors for column c if stale. One parse per
+/// cell total; every later numeric op reads nums/ints directly.
+pub fn ensure_typed(mut df: DataFrame, c: u64) {
+    if df.cols[c].typed && df.cols[c].nums.len() == df.cols[c].vals.len() { return }
+    let n = df.cols[c].vals.len()
+    let nums = Vec.with_capacity<f64>(n)
+    let ints = Vec.with_capacity<i64>(n)
+    let ok = Vec.with_capacity<bool>(n)
+    let all_int = true
+    let num_count: u64 = 0
+    for r in 0..n {
+        if df.cols[c].nulls[r] {
+            nums.push(0.0); ok.push(false)
+            if all_int { ints.push(0) }
+            continue
+        }
+        let v = fast_parse_num(df.cols[c].vals[r])
+        if v is Option.Some(x) {
+            nums.push(x)
+            ok.push(true)
+            num_count = num_count + 1
+            if all_int {
+                if x == x.floor() && x.abs() < 9007199254740992.0 {
+                    ints.push(x.to_i64())
+                } else {
+                    // float column: drop the i64 vector entirely
+                    all_int = false
+                    ints = move Vec.new<i64>()
+                }
+            }
+        } else {
+            nums.push(0.0); ok.push(false)
+            if all_int { all_int = false; ints = move Vec.new<i64>() }
+        }
+    }
+    df.cols[c].nums = move nums
+    df.cols[c].ints = move ints
+    df.cols[c].num_ok = move ok
+    df.cols[c].all_int = all_int
+    df.cols[c].num_count = num_count
+    df.cols[c].typed = true
+}
+
+/// Mark typed cache stale after vals mutation (clean/fillna/join pushes).
+pub fn invalidate_typed(mut df: DataFrame, c: u64) {
+    df.cols[c].typed = false
+}
+
+/// Build from row-major data; first row is header when header=true.
+pub fn from_rows(rows: Vec<Vec<str>>, header: bool) -> DataFrame {
+    let df = DataFrame.new()
+    if rows.len() == 0 { return df }
+    let start: u64 = if header { 1 } else { 0 }
+    let width = rows[0].len()
+    for c in 0..width {
+        let name = if header { rows[0][c].trim() } else { "col${c + 1}" }
+        let vals: Vec<str> = []
+        let nulls: Vec<bool> = []
+        for r in start..rows.len() {
+            let v = if c < rows[r].len() { rows[r][c].clone() } else { "" }
+            nulls.push(is_null_text(v))
+            vals.push(move v)
+        }
+        df.add_col(if name.is_empty() { "col${c + 1}" } else { name }, move vals, move nulls)
+    }
+    df
+}
+
+pub fn DataFrame.to_rows(df: DataFrame) -> Vec<Vec<str>> {
+    let rows: Vec<Vec<str>> = []
+    let head: Vec<str> = []
+    for c in 0..df.cols.len() { head.push(df.cols[c].name.clone()) }
+    rows.push(move head)
+    for r in 0..df.nrows() {
+        let line: Vec<str> = []
+        for c in 0..df.cols.len() {
+            if df.cols[c].nulls[r] { line.push("") } else { line.push(df.cols[c].vals[r].clone()) }
+        }
+        rows.push(move line)
+    }
+    rows
+}
+
+pub fn is_null_text(v: str) -> bool {
+    // Allocation-free: trim by index, case-insensitive compare by byte.
+    let lo: u64 = 0
+    let hi = v.len()
+    while lo < hi && (v.byte(lo) == 32u8 || v.byte(lo) == 9u8) { lo = lo + 1 }
+    while hi > lo && (v.byte(hi - 1) == 32u8 || v.byte(hi - 1) == 9u8
+        || v.byte(hi - 1) == 13u8 || v.byte(hi - 1) == 10u8) { hi = hi - 1 }
+    let len = hi - lo
+    if len == 0 { return true }
+    if len > 4 { return false }
+    // null / none (4), nan / n/a (3), na (2)
+    let b0 = lower_byte(v.byte(lo))
+    if len == 2 { return b0 == 110u8 && lower_byte(v.byte(lo + 1)) == 97u8 }
+    if len == 3 {
+        return b0 == 110u8
+            && ((lower_byte(v.byte(lo + 1)) == 97u8 && lower_byte(v.byte(lo + 2)) == 110u8)
+                || (v.byte(lo + 1) == 47u8 && lower_byte(v.byte(lo + 2)) == 97u8))
+    }
+    b0 == 110u8 && ((lower_byte(v.byte(lo + 1)) == 117u8
+        && lower_byte(v.byte(lo + 2)) == 108u8 && lower_byte(v.byte(lo + 3)) == 108u8)
+        || (lower_byte(v.byte(lo + 1)) == 111u8
+        && lower_byte(v.byte(lo + 2)) == 110u8 && lower_byte(v.byte(lo + 3)) == 101u8))
+}
+
+pub fn lower_byte(c: u8) -> u8 {
+    if c >= 65u8 && c <= 90u8 { c + 32u8 } else { c }
+}
+
+// ---------- type inference / schema ----------
+
+pub fn col_kind(df: DataFrame, c: u64) -> str {
+    let seen: u64 = 0
+    let can_int = true
+    let can_float = true
+    let can_bool = true
+    let can_date = true
+    for r in 0..df.nrows() {
+        if df.cols[c].nulls[r] { continue }
+        let v = df.cols[c].vals[r].trim()
+        seen = seen + 1
+        if can_int && !is_int_text(v) { can_int = false }
+        if can_float && !can_int && parse_num(v).is_none() { can_float = false }
+        if can_bool {
+            let lv = lower(v)
+            if lv != "true" && lv != "false" { can_bool = false }
+        }
+        if can_date && parse_date_iso(v).is_empty() { can_date = false }
+        if !can_int && !can_float && !can_bool && !can_date { return "str" }
+    }
+    if seen == 0 { return "str" }
+    if can_int { return "int" }
+    if can_float { return "float" }
+    if can_bool { return "bool" }
+    if can_date { return "date" }
+    "str"
+}
+
+pub fn DataFrame.schema_text(df: DataFrame) -> str {
+    let out: str = "rows=${df.nrows()} cols=${df.ncols()}\n"
+    for c in 0..df.cols.len() {
+        let nulls: u64 = 0
+        for r in 0..df.nrows() { if df.cols[c].nulls[r] { nulls = nulls + 1 } }
+        out.push("${df.cols[c].name}\t${col_kind(df, c)}\tnulls=${nulls}\n")
+    }
+    out
+}
+
+pub fn is_int_text(v: str) -> bool {
+    if v.is_empty() { return false }
+    let i: u64 = if v.byte(0) == 45u8 || v.byte(0) == 43u8 { 1 } else { 0 }
+    if i >= v.len() { return false }
+    while i < v.len() {
+        if !is_digit(v.byte(i)) { return false }
+        i = i + 1
+    }
+    true
+}
+
+/// Lenient number parse: strips currency symbols, commas, %, spaces.
+/// "₹1,250.50" -> 1250.5 ; "(500)" -> -500 ; plain text -> None.
+/// Allocation-free manual scan (was Bytes alloc + parse_f64 per cell).
+pub fn parse_num(v: str) -> Option<f64> { fast_parse_num(v) }
+
+fn skip_currency_sym(v: str, start: u64, hi: u64) -> u64 {
+    let i = start
+    while i < hi {
+        let b0 = v.byte(i)
+        if b0 == 36u8 { i = i + 1; continue } // $
+        // UTF-8 £ (C2 A3) or ¥ (C2 A5)
+        if b0 == 194u8 && i + 1 < hi && (v.byte(i + 1) == 163u8 || v.byte(i + 1) == 165u8) {
+            i = i + 2; continue
+        }
+        // UTF-8 ₹ (E2 82 B9) or € (E2 82 AC)
+        if b0 == 226u8 && i + 2 < hi && v.byte(i + 1) == 130u8
+            && (v.byte(i + 2) == 185u8 || v.byte(i + 2) == 172u8) {
+            i = i + 3; continue
+        }
+        break
+    }
+    i
+}
+
+pub fn fast_parse_num(v: str) -> Option<f64> {
+    let n = v.len()
+    let i: u64 = 0
+    while i < n && (v.byte(i) == 32u8 || v.byte(i) == 9u8) { i = i + 1 }
+    let hi = n
+    while hi > i && (v.byte(hi - 1) == 32u8 || v.byte(hi - 1) == 9u8
+        || v.byte(hi - 1) == 13u8) { hi = hi - 1 }
+    if i >= hi { return Option.None }
+    let neg = false
+    if v.byte(i) == 40u8 && v.byte(hi - 1) == 41u8 { // (500)
+        neg = true
+        i = i + 1
+        hi = hi - 1
+        while i < hi && (v.byte(i) == 32u8 || v.byte(i) == 9u8) { i = i + 1 }
+        while hi > i && (v.byte(hi - 1) == 32u8 || v.byte(hi - 1) == 9u8) { hi = hi - 1 }
+    }
+    if i < hi && (v.byte(i) == 45u8 || v.byte(i) == 43u8) {
+        if v.byte(i) == 45u8 { neg = !neg }
+        i = i + 1
+        while i < hi && (v.byte(i) == 32u8 || v.byte(i) == 9u8) { i = i + 1 }
+    }
+    // Skip known leading currency symbols (₹, $, €, £, ¥) and ASCII Rs./Rs/INR prefixes.
+    i = skip_currency_sym(v, i, hi)
+    if i + 2 <= hi {
+        let c0 = v.byte(i)
+        let c1 = v.byte(i + 1)
+        if (c0 == 82u8 || c0 == 114u8) && (c1 == 83u8 || c1 == 115u8) {
+            let next_i = i + 2
+            if next_i < hi && v.byte(next_i) == 46u8 { next_i = next_i + 1 }
+            if next_i < hi && (v.byte(next_i) == 32u8 || v.byte(next_i) == 9u8 || is_digit(v.byte(next_i)) || v.byte(next_i) == 45u8 || v.byte(next_i) == 43u8) {
+                i = next_i
+            }
+        } else if i + 3 <= hi && (c0 == 73u8 || c0 == 105u8) && (c1 == 78u8 || c1 == 110u8) && (v.byte(i + 2) == 82u8 || v.byte(i + 2) == 114u8) {
+            let next_i = i + 3
+            if next_i < hi && v.byte(next_i) == 46u8 { next_i = next_i + 1 }
+            if next_i < hi && (v.byte(next_i) == 32u8 || v.byte(next_i) == 9u8 || is_digit(v.byte(next_i)) || v.byte(next_i) == 45u8 || v.byte(next_i) == 43u8) {
+                i = next_i
+            }
+        }
+    }
+    while i < hi && (v.byte(i) == 32u8 || v.byte(i) == 9u8) { i = i + 1 }
+    i = skip_currency_sym(v, i, hi)
+    if i < hi && (v.byte(i) == 45u8 || v.byte(i) == 43u8) {
+        if v.byte(i) == 45u8 { neg = !neg }
+        i = i + 1
+    }
+    while i < hi && (v.byte(i) == 32u8 || v.byte(i) == 9u8) { i = i + 1 }
+    i = skip_currency_sym(v, i, hi)
+    let value: f64 = 0.0
+    let digits: u64 = 0
+    while i < hi {
+        let c = v.byte(i)
+        if is_digit(c) {
+            value = value * 10.0 + (c - 48u8).to_f64()
+            digits = digits + 1
+            i = i + 1
+        } else if c == 44u8 { // thousands comma
+            i = i + 1
+        } else { break }
+    }
+    if i < hi && v.byte(i) == 46u8 { // fraction
+        i = i + 1
+        let scale: f64 = 0.1
+        while i < hi && is_digit(v.byte(i)) {
+            value = value + (v.byte(i) - 48u8).to_f64() * scale
+            scale = scale * 0.1
+            digits = digits + 1
+            i = i + 1
+        }
+    }
+    if digits == 0 { return Option.None }
+    if i < hi && (v.byte(i) == 101u8 || v.byte(i) == 69u8) { // exponent
+        let j = i + 1
+        let eneg = false
+        if j < hi && (v.byte(j) == 45u8 || v.byte(j) == 43u8) {
+            eneg = v.byte(j) == 45u8
+            j = j + 1
+        }
+        let exp: i64 = 0
+        let edigits: u64 = 0
+        while j < hi && is_digit(v.byte(j)) {
+            if exp <= 308 {
+                exp = exp * 10 + (v.byte(j) - 48u8).to_i64()
+            }
+            edigits = edigits + 1
+            j = j + 1
+        }
+        if edigits == 0 || exp > 308 { return Option.None }
+        let mult: f64 = 10.0f64.pow(exp.to_f64())
+        value = if eneg { value / mult } else { value * mult }
+        i = j
+    }
+    while i < hi && (v.byte(i) == 32u8 || v.byte(i) == 9u8) { i = i + 1 }
+    // Optional Indian scale suffix (Cr/crore, L/lakh/lac, k) or trailing %/currency symbols.
+    if i < hi {
+        let tail = lower(v[i..hi].trim())
+        if tail == "cr" || tail == "crore" || tail == "crores" {
+            value = value * 10000000.0
+            i = hi
+        } else if tail == "l" || tail == "lakh" || tail == "lakhs" || tail == "lac" || tail == "lacs" {
+            value = value * 100000.0
+            i = hi
+        } else if tail == "k" {
+            value = value * 1000.0
+            i = hi
+        }
+    }
+    while i < hi {
+        let c = v.byte(i)
+        if c == 37u8 || c == 32u8 || c == 9u8 { i = i + 1 }
+        else {
+            let next_i = skip_currency_sym(v, i, hi)
+            if next_i > i { i = next_i } else { return Option.None }
+        }
+    }
+    if !(value == value) || value > 1.797e308 || value < -1.797e308 { return Option.None }
+    Option.Some(if neg { 0.0 - value } else { value })
+}
+
+pub fn fmt_num(n: f64) -> str {
+    if !(n == n) || n > 1.797e308 || n < -1.797e308 { return "" }
+    if n == n.floor() && n.abs() < 9007199254740992.0 {
+        let s: str = ""
+        std.text.push_i64(mut s, n.to_i64())
+        return s
+    }
+    if n.abs() > 1.0e200 || (n != 0.0 && n.abs() < 1.0e-5) { return "$n" }
+    let r = (n * 1000000.0).round() / 1000000.0
+    "$r"
+}
+
+// ---------- string helpers (BloodSheet cleanup semantics) ----------
+
+pub fn is_digit(c: u8) -> bool { c >= 48u8 && c <= 57u8 }
+pub fn is_alpha(c: u8) -> bool { (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8) }
+
+pub fn lower(s: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        b.push_byte(if c >= 65u8 && c <= 90u8 { c + 32u8 } else { c })
+    }
+    b.to_str() ?? s.clone()
+}
+
+pub fn upper(s: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        b.push_byte(if c >= 97u8 && c <= 122u8 { c - 32u8 } else { c })
+    }
+    b.to_str() ?? s.clone()
+}
+
+/// Trim + collapse internal whitespace runs to one space.
+pub fn trim_all(s: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(s.len())
+    let pending = false
+    let started = false
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c == 32u8 || c == 9u8 || c == 10u8 || c == 13u8 {
+            if started { pending = true }
+        } else {
+            if pending { b.push_byte(32u8) }
+            pending = false
+            started = true
+            b.push_byte(c)
+        }
+    }
+    b.to_str() ?? s.clone()
+}
+
+pub fn title_case(s: str) -> str {
+    let t = trim_all(s)
+    let b = std.bytes.Bytes.with_capacity(t.len())
+    let word_start = true
+    for i in 0..t.len() {
+        let c = t.byte(i)
+        if is_alpha(c) {
+            if word_start {
+                b.push_byte(if c >= 97u8 && c <= 122u8 { c - 32u8 } else { c })
+            } else {
+                b.push_byte(if c >= 65u8 && c <= 90u8 { c + 32u8 } else { c })
+            }
+            word_start = false
+        } else {
+            b.push_byte(c)
+            word_start = c == 32u8 || c == 45u8 || c == 39u8
+        }
+    }
+    b.to_str() ?? t
+}
+
+pub fn digits_of(s: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() { if is_digit(s.byte(i)) { b.push_byte(s.byte(i)) } }
+    b.to_str() ?? ""
+}
+
+/// Indian mobile -> +91XXXXXXXXXX, "" if not 10-digit mobile.
+pub fn normalize_phone_in(s: str) -> str {
+    let d = digits_of(s)
+    let core = if d.len() == 12 && d.starts_with("91") { d[2..12].clone() }
+        else if d.len() == 11 && d.starts_with("0") { d[1..11].clone() }
+        else if d.len() == 10 { d.clone() } else { return "" }
+    let first = core.byte(0)
+    if first < 54u8 || first > 57u8 { return "" }
+    "+91${core}"
+}
+
+pub fn extract_email(s: str) -> str {
+    let parts = s.split(" ")
+    for i in 0..parts.len() {
+        let p = parts[i].trim()
+        if p.contains("@") && p.contains(".") {
+            let clean = p.replace(",", "").replace(";", "").replace("<", "").replace(">", "")
+            return lower(clean)
+        }
+    }
+    ""
+}
+
+fn days_in_month(y: u64, m: u64) -> u64 {
+    if m == 2 {
+        let leap = (y % 4 == 0) && (y % 100 != 0 || y % 400 == 0)
+        return if leap { 29 } else { 28 }
+    }
+    if m == 4 || m == 6 || m == 9 || m == 11 { return 30 }
+    if m >= 1 && m <= 12 { return 31 }
+    0
+}
+
+fn valid_ymd(y: u64, m: u64, d: u64) -> bool {
+    if y < 1 || y > 9999 || m < 1 || m > 12 { return false }
+    d >= 1 && d <= days_in_month(y, m)
+}
+
+/// Parse common date formats -> ISO YYYY-MM-DD, "" on failure.
+/// Accepts YYYY-MM-DD, DD/MM/YYYY, DD-MM-YYYY, DD Mon YYYY, Mon DD YYYY.
+pub fn parse_date_iso(s: str) -> str {
+    let t = trim_all(s)
+    if t.len() == 10 && t.byte(4) == 45u8 && t.byte(7) == 45u8 {
+        if is_int_text(t[0..4].clone()) && is_int_text(t[5..7].clone()) && is_int_text(t[8..10].clone()) {
+            let y = std.num.parse_u64(t[0..4].clone()) ?? return ""
+            let m = std.num.parse_u64(t[5..7].clone()) ?? return ""
+            let d = std.num.parse_u64(t[8..10].clone()) ?? return ""
+            if valid_ymd(y, m, d) { return t.clone() }
+        }
+        return ""
+    }
+    let norm = t.replace("/", "-").replace(",", " ")
+    let parts = norm.split("-")
+    if parts.len() == 3 {
+        let a = parts[0].trim()
+        let b = parts[1].trim()
+        let c = parts[2].trim()
+        if a.len() == 4 && b.len() <= 2 && c.len() <= 2 {
+            let y = std.num.parse_u64(a) ?? return ""
+            let m = std.num.parse_u64(b) ?? return ""
+            let d = std.num.parse_u64(c) ?? return ""
+            if valid_ymd(y, m, d) {
+                return "${a}-${pad2(m)}-${pad2(d)}"
+            }
+            return ""
+        }
+        if c.len() == 4 && a.len() <= 2 && b.len() <= 2 {
+            let y = std.num.parse_u64(c) ?? return ""
+            let d = std.num.parse_u64(a) ?? return ""
+            let m = std.num.parse_u64(b) ?? return ""
+            if valid_ymd(y, m, d) {
+                return "${c}-${pad2(m)}-${pad2(d)}"
+            }
+        }
+        return ""
+    }
+    let words = trim_all(norm.replace("-", " ")).split(" ")
+    if words.len() == 3 {
+        // DD Mon YYYY
+        let m1 = month_num(words[1])
+        if m1 > 0 && words[2].len() == 4 {
+            let y = std.num.parse_u64(words[2]) ?? return ""
+            let d = std.num.parse_u64(words[0]) ?? return ""
+            if valid_ymd(y, m1, d) { return "${words[2]}-${pad2(m1)}-${pad2(d)}" }
+        }
+        // Mon DD YYYY
+        let m2 = month_num(words[0])
+        if m2 > 0 && words[2].len() == 4 {
+            let y = std.num.parse_u64(words[2]) ?? return ""
+            let d = std.num.parse_u64(words[1]) ?? return ""
+            if valid_ymd(y, m2, d) { return "${words[2]}-${pad2(m2)}-${pad2(d)}" }
+        }
+    }
+    ""
+}
+
+fn pad2(n: u64) -> str { if n < 10 { "0$n" } else { "$n" } }
+
+fn month_num(w: str) -> u64 {
+    let m = lower(w.trim())
+    if m.starts_with("jan") { return 1 }
+    if m.starts_with("feb") { return 2 }
+    if m.starts_with("mar") { return 3 }
+    if m.starts_with("apr") { return 4 }
+    if m.starts_with("may") { return 5 }
+    if m.starts_with("jun") { return 6 }
+    if m.starts_with("jul") { return 7 }
+    if m.starts_with("aug") { return 8 }
+    if m.starts_with("sep") { return 9 }
+    if m.starts_with("oct") { return 10 }
+    if m.starts_with("nov") { return 11 }
+    if m.starts_with("dec") { return 12 }
+    0
+}
+
+// ---------- CSV (snapshot-adapted from BloodSheet csv.blood) ----------
+
+pub fn parse_csv(text: str) -> Vec<Vec<str>> fails { FrameError } {
+    parse_csv_delim(text, 44u8)?
+}
+
+pub fn parse_csv_delim(text: str, delim: u8) -> Vec<Vec<str>> fails { FrameError } {
+    let rows: Vec<Vec<str>> = []
+    if text.is_empty() { return rows }
+    let row: Vec<str> = []
+    let field = std.bytes.Bytes.new()
+    let in_quotes = false
+    let quoted = false
+    let field_start: u64 = 0
+    let i: u64 = 0
+    let n = text.len()
+    while i < n {
+        let c = text.byte(i)
+        if in_quotes {
+            if c == 34u8 {
+                if i + 1 < n && text.byte(i + 1) == 34u8 {
+                    field.push_byte(34u8)
+                    i = i + 2
+                } else {
+                    in_quotes = false
+                    i = i + 1
+                }
+            } else {
+                field.push_byte(c)
+                i = i + 1
+            }
+        } else if c == 34u8 && i == field_start && !quoted {
+            in_quotes = true
+            quoted = true
+            i = i + 1
+        } else if c == delim {
+            if quoted {
+                row.push(move field_text(field, i)?)
+                field.clear()
+            } else {
+                row.push(text[field_start..i].clone())
+            }
+            quoted = false
+            i = i + 1
+            field_start = i
+        } else if c == 13u8 || c == 10u8 {
+            if quoted {
+                row.push(move field_text(field, i)?)
+                field.clear()
+            } else {
+                row.push(text[field_start..i].clone())
+            }
+            quoted = false
+            rows.push(move std.mem.take(mut row))
+            if c == 13u8 && i + 1 < n && text.byte(i + 1) == 10u8 { i = i + 2 } else { i = i + 1 }
+            field_start = i
+        } else {
+            if quoted { field.push_byte(c) }
+            i = i + 1
+        }
+    }
+    if in_quotes { fail FrameError.Parse { at: n, msg: "unterminated quoted CSV field" } }
+    if quoted || field_start < n || row.len() > 0 {
+        if quoted {
+            row.push(move field_text(field, n)?)
+        } else {
+            row.push(text[field_start..n].clone())
+        }
+        rows.push(move std.mem.take(mut row))
+    }
+    rows
+}
+
+fn field_text(field: std.bytes.Bytes, at: u64) -> str fails { FrameError } {
+    field.to_str() ?? fail FrameError.Parse { at, msg: "CSV field is not valid UTF-8" }
+}
+
+pub fn export_csv(rows: Vec<Vec<str>>) -> str {
+    let out: str = ""
+    for r in 0..rows.len() {
+        for c in 0..rows[r].len() {
+            if c > 0 { out.push(",") }
+            append_csv_field(mut out, rows[r][c])
+        }
+        out.push("\n")
+    }
+    out
+}
+
+/// Append one CSV field (single-pass scan), quoting only when needed.
+pub fn append_csv_field_delim(mut out: str, s: str, delim: u8) {
+    let n = s.len()
+    let needs = n > 0 && (s.byte(0) == 32u8 || s.byte(n - 1) == 32u8)
+    if !needs {
+        for i in 0..n {
+            let c = s.byte(i)
+            if c == delim || c == 34u8 || c == 10u8 || c == 13u8 { needs = true; break }
+        }
+    }
+    if !needs { out.push(s); return }
+    out.push("\"")
+    let run: u64 = 0
+    for i in 0..n {
+        if s.byte(i) == 34u8 {
+            if i > run { out.push(s[run..i]) }
+            out.push("\"\"")
+            run = i + 1
+        }
+    }
+    if n > run { out.push(s[run..n]) }
+    out.push("\"")
+}
+
+fn append_csv_field(mut out: str, s: str) {
+    append_csv_field_delim(mut out, s, 44u8)
+}
+
+pub fn delim_str(delim: u8) -> str {
+    if delim == 44u8 { return "," }
+    if delim == 9u8 { return "\t" }
+    if delim == 59u8 { return ";" }
+    if delim == 124u8 { return "|" }
+    let b: Vec<u8> = [delim]
+    std.text.from_utf8(b) ?? ","
+}
+
+pub fn read_csv_text(text: str) -> DataFrame fails { FrameError } {
+    read_csv_projected(text, [])?
+}
+
+/// Streaming CSV loader: header parsed once, body fed in record-aligned
+/// chunks (each feed ends at a record boundary, or is the final tail).
+/// Dictionary interning state persists across feeds, so a column that
+/// goes high-cardinality in chunk 1 stays plain in later chunks, and
+/// low-cardinality values keep sharing one allocation. The caller owns
+/// chunking (main.blood reads the file in ~2 MB pieces), so peak memory
+/// is the materialised columns + one chunk, never the whole file text.
+pub struct CsvLoader {
+    width: u64,
+    delim: u8,
+    keep_pos: Vec<i64>,
+    out_names: Vec<str>,
+    header_len: u64,
+    dicts: Vec<Map<str, u64>>,
+    interned: Vec<Vec<str>>,
+    interned_null: Vec<Vec<bool>>,
+    intern_on: Vec<bool>,
+}
+
+pub fn csv_loader_new(header_line: str, keep: Vec<str>) -> CsvLoader fails { FrameError } {
+    csv_loader_new_delim(header_line, keep, 44u8)?
+}
+
+pub fn csv_loader_new_delim(header_line: str, keep: Vec<str>, delim: u8) -> CsvLoader fails { FrameError } {
+    let header = parse_csv_delim(header_line.clone(), delim)?
+    let names: Vec<str> = if header.len() == 0 { [] } else { header[0].clone() }
+    let width = names.len()
+    let keep_pos: Vec<i64> = []
+    let out_names: Vec<str> = []
+    for c in 0..width {
+        let want = keep.len() == 0
+        if !want {
+            for k in 0..keep.len() {
+                if lower(names[c].trim()) == lower(keep[k].trim()) { want = true }
+            }
+        }
+        if want {
+            keep_pos.push(out_names.len().to_i64())
+            let nm = names[c].trim()
+            out_names.push(if nm.is_empty() { "col${c + 1}" } else { nm })
+        } else {
+            keep_pos.push(-1)
+        }
+    }
+    let dicts: Vec<Map<str, u64>> = []
+    let interned: Vec<Vec<str>> = []
+    let interned_null: Vec<Vec<bool>> = []
+    let intern_on: Vec<bool> = []
+    for _ in 0..out_names.len() {
+        dicts.push(move Map.new<str, u64>())
+        let empty: Vec<str> = []
+        interned.push(move empty)
+        let enull: Vec<bool> = []
+        interned_null.push(move enull)
+        intern_on.push(true)
+    }
+    CsvLoader {
+        width, delim, keep_pos: move keep_pos, out_names: move out_names,
+        header_len: header_line.len(),
+        dicts: move dicts, interned: move interned, interned_null: move interned_null, intern_on: move intern_on,
+    }
+}
+
+/// Fresh frame with the loader's output columns, reserved for est_rows.
+pub fn CsvLoader.new_frame(loader: CsvLoader, est_rows: u64) -> DataFrame {
+    let df = DataFrame.new()
+    for c in 0..loader.out_names.len() {
+        df.add_col(loader.out_names[c], [], [])
+        df.cols[c].vals = move Vec.with_capacity<str>(est_rows)
+        df.cols[c].nulls = move Vec.with_capacity<bool>(est_rows)
+    }
+    df
+}
+
+/// Append the records in `text` to df. `text` must start at a record
+/// boundary and end at one too, unless it is the final tail of the file
+/// (then a missing trailing newline / trailing comma is handled here).
+pub fn CsvLoader.feed(mut loader: CsvLoader, mut df: DataFrame, text: str) -> () fails { FrameError } {
+    if loader.out_names.len() == 0 || text.is_empty() { return }
+    let n = text.len()
+    let width = loader.width
+    let delim = loader.delim
+    let i: u64 = 0
+    let col: u64 = 0
+    let row_fields: u64 = 0
+    let field = std.bytes.Bytes.new()
+    while i < n {
+        let field_start = i
+        let keep_col = col < width && loader.keep_pos[col] >= 0
+        if text.byte(i) == 34u8 {
+            i = i + 1
+            let closed = false
+            while i < n {
+                let c = text.byte(i)
+                if c == 34u8 {
+                    if i + 1 < n && text.byte(i + 1) == 34u8 {
+                        if keep_col { field.push_byte(34u8) }
+                        i = i + 2
+                    } else {
+                        closed = true
+                        i = i + 1
+                        break
+                    }
+                } else {
+                    if keep_col { field.push_byte(c) }
+                    i = i + 1
+                }
+            }
+            if !closed { fail FrameError.Parse { at: n, msg: "unterminated quoted CSV field" } }
+            while i < n {
+                let c = text.byte(i)
+                if c == delim || c == 10u8 || c == 13u8 { break }
+                if keep_col { field.push_byte(c) }
+                i = i + 1
+            }
+            if keep_col {
+                let oc = loader.keep_pos[col].to_u64()
+                let v = field_text(field, i)?
+                let is_n = is_null_text(v)
+                df.cols[oc].nulls.push(is_n)
+                push_interned(mut df, oc, mut loader.dicts, mut loader.interned, mut loader.interned_null, mut loader.intern_on, is_n, v)
+            }
+            field.clear()
+        } else {
+            while i < n {
+                let c = text.byte(i)
+                if c == delim || c == 10u8 || c == 13u8 { break }
+                i = i + 1
+            }
+            if keep_col {
+                let oc = loader.keep_pos[col].to_u64()
+                if loader.intern_on[oc] {
+                    let found = loader.dicts[oc].lookup(text[field_start..i])
+                    if found is Option.Some(g) {
+                        df.cols[oc].nulls.push(loader.interned_null[oc][g])
+                        df.cols[oc].vals.push(loader.interned[oc][g].clone())
+                    } else {
+                        let v = text[field_start..i].clone()
+                        let is_n = is_null_text(v)
+                        df.cols[oc].nulls.push(is_n)
+                        push_interned(mut df, oc, mut loader.dicts, mut loader.interned, mut loader.interned_null, mut loader.intern_on, is_n, v)
+                    }
+                } else {
+                    let v = text[field_start..i].clone()
+                    df.cols[oc].nulls.push(is_null_text(v))
+                    df.cols[oc].vals.push(move v)
+                }
+            }
+        }
+        row_fields = row_fields + 1
+        col = col + 1
+        if i >= n { break }
+        if text.byte(i) == delim {
+            i = i + 1
+            if i >= n {
+                // trailing comma at EOF = one last empty field
+                if col < width && loader.keep_pos[col] >= 0 {
+                    let oc = loader.keep_pos[col].to_u64()
+                    df.cols[oc].vals.push("")
+                    df.cols[oc].nulls.push(true)
+                }
+                row_fields = row_fields + 1
+                break
+            }
+        } else {
+            if text.byte(i) == 13u8 && i + 1 < n && text.byte(i + 1) == 10u8 { i = i + 2 } else { i = i + 1 }
+            pad_csv_row(mut df, loader.keep_pos, row_fields, width)
+            col = 0
+            row_fields = 0
+        }
+    }
+    if row_fields > 0 { pad_csv_row(mut df, loader.keep_pos, row_fields, width) }
+}
+
+/// Direct columnar CSV parse of an in-memory text: fields are sliced
+/// straight into column vectors (no row-major Vec<Vec<str>> + transpose
+/// clone). File loads go through the streaming loader in main.blood;
+/// this stays for tests, demo data and sheet CSV text.
+pub fn read_csv_projected(text: str, keep: Vec<str>) -> DataFrame fails { FrameError } {
+    let df = DataFrame.new()
+    if text.is_empty() { return df }
+    let n = text.len()
+    // --- header line (quote-aware scan, as before) ---
+    let he: u64 = 0
+    let in_q = false
+    while he < n {
+        let c = text.byte(he)
+        if c == 34u8 { in_q = !in_q }
+        if !in_q && (c == 10u8 || c == 13u8) { break }
+        he = he + 1
+    }
+    let loader = csv_loader_new(text[0..he].clone(), keep)?
+    if loader.width == 0 { return df }
+    // Reserve approx rows from header width as line-length proxy
+    // (closer than a fixed guess; avoids Vec regrowth + over-reserve).
+    let est_rows = n / (he + 1) + 16
+    if est_rows > 65536 { est_rows = 65536 }
+    let out = loader.new_frame(est_rows)
+    let i = he
+    if i < n && text.byte(i) == 13u8 { i = i + 1 }
+    if i < n && text.byte(i) == 10u8 { i = i + 1 }
+    if i < n { loader.feed(mut out, text[i..n])? }
+    out
+}
+
+fn push_interned(mut df: DataFrame, oc: u64, mut dicts: Vec<Map<str, u64>>,
+                 mut interned: Vec<Vec<str>>, mut interned_null: Vec<Vec<bool>>,
+                 mut intern_on: Vec<bool>, is_n: bool, move v: str) {
+    if !intern_on[oc] {
+        df.cols[oc].vals.push(move v)
+        return
+    }
+    let found = dicts[oc].lookup(v)
+    if found is Option.Some(g) {
+        df.cols[oc].vals.push(interned[oc][g].clone())
+        return
+    }
+    if interned[oc].len() >= 8192 {
+        intern_on[oc] = false
+        dicts[oc] = move Map.new<str, u64>()
+        let empty: Vec<str> = []
+        interned[oc] = move empty
+        let enull: Vec<bool> = []
+        interned_null[oc] = move enull
+        df.cols[oc].vals.push(move v)
+        return
+    }
+    dicts[oc].insert(move v.clone(), interned[oc].len())
+    interned[oc].push(move v.clone())
+    interned_null[oc].push(is_n)
+    df.cols[oc].vals.push(move v)
+}
+
+fn pad_csv_row(mut df: DataFrame, keep_pos: Vec<i64>, row_fields: u64, width: u64) {
+    let c = row_fields
+    while c < width {
+        if keep_pos[c] >= 0 {
+            let oc = keep_pos[c].to_u64()
+            df.cols[oc].vals.push("")
+            df.cols[oc].nulls.push(true)
+        }
+        c = c + 1
+    }
+}
+
+/// Direct columnar CSV: no row-major transpose, no per-cell clone.
+pub fn DataFrame.to_csv(df: DataFrame) -> str {
+    df.to_csv_delim(44u8)
+}
+
+pub fn DataFrame.to_csv_header_delim(df: DataFrame, delim: u8) -> str {
+    let sep = delim_str(delim)
+    let out: str = ""
+    for c in 0..df.cols.len() {
+        if c > 0 { out.push(sep) }
+        append_csv_field_delim(mut out, df.cols[c].name, delim)
+    }
+    out.push("\n")
+    out
+}
+
+pub fn DataFrame.to_csv_rows_delim(df: DataFrame, delim: u8) -> str {
+    let sep = delim_str(delim)
+    let out: str = ""
+    for r in 0..df.nrows() {
+        for c in 0..df.cols.len() {
+            if c > 0 { out.push(sep) }
+            if !df.cols[c].nulls[r] { append_csv_field_delim(mut out, df.cols[c].vals[r], delim) }
+        }
+        out.push("\n")
+    }
+    out
+}
+
+pub fn DataFrame.to_csv_delim(df: DataFrame, delim: u8) -> str {
+    let out = df.to_csv_header_delim(delim)
+    out.push(df.to_csv_rows_delim(delim))
+    out
+}
+
+// ---------- JSON: array of flat objects ----------
+
+pub fn DataFrame.to_json(df: DataFrame) -> str {
+    let qnames: Vec<str> = []
+    for c in 0..df.cols.len() { qnames.push(json_quote(df.cols[c].name)) }
+    let out: str = "[\n"
+    for r in 0..df.nrows() {
+        if r > 0 { out.push(",\n") }
+        out.push("  {")
+        for c in 0..df.cols.len() {
+            if c > 0 { out.push(", ") }
+            out.push(qnames[c])
+            out.push(": ")
+            if df.cols[c].nulls[r] {
+                out.push("null")
+            } else {
+                let v = df.cols[c].vals[r].trim()
+                let num: Option<f64> = if is_json_num_text(v) { parse_num(v) } else { Option.None }
+                if num is Option.Some(n) {
+                    let nf = fmt_num(n)
+                    if !nf.is_empty() { out.push(nf) } else { out.push(json_quote(df.cols[c].vals[r])) }
+                } else {
+                    let lv = lower(v)
+                    if lv == "true" || lv == "false" {
+                        out.push(lv)
+                    } else {
+                        out.push(json_quote(df.cols[c].vals[r]))
+                    }
+                }
+            }
+        }
+        out.push("}")
+    }
+    out.push("\n]\n")
+    out
+}
+
+fn is_json_num_text(v: str) -> bool {
+    if !is_plain_num(v) { return false }
+    // Preserve leading-zero codes ("007", "0123") and >15-digit integer IDs as strings.
+    let start: u64 = if v.byte(0) == 45u8 || v.byte(0) == 43u8 { 1 } else { 0 }
+    if start >= v.len() { return false }
+    if v.byte(start) == 48u8 && start + 1 < v.len() && is_digit(v.byte(start + 1)) { return false }
+    if is_int_text(v) && v.len() - start > 15 { return false }
+    true
+}
+
+fn is_plain_num(v: str) -> bool {
+    for i in 0..v.len() {
+        let c = v.byte(i)
+        if !(is_digit(c) || c == 46u8 || c == 45u8 || c == 43u8 || c == 101u8 || c == 69u8) {
+            return false
+        }
+    }
+    v.len() > 0
+}
+
+pub fn json_quote(s: str) -> str {
+    let out: str = "\""
+    let hex = "0123456789abcdef"
+    let run: u64 = 0
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c == 34u8 || c == 92u8 || c == 10u8 || c == 13u8 || c == 9u8 || c < 32u8 {
+            if i > run { out.push(s[run..i]) }
+            if c == 34u8 { out.push("\\\"") }
+            else if c == 92u8 { out.push("\\\\") }
+            else if c == 10u8 { out.push("\\n") }
+            else if c == 13u8 { out.push("\\r") }
+            else if c == 9u8 { out.push("\\t") }
+            else {
+                let u = c.to_u64()
+                out.push("\\u00")
+                out.push(hex[u / 16..u / 16 + 1])
+                out.push(hex[u % 16..u % 16 + 1])
+            }
+            run = i + 1
+        }
+    }
+    if s.len() > run { out.push(s[run..s.len()]) }
+    out.push("\"")
+    out
+}
+
+/// Parse [{"k":v,...},...] flat objects. Keys from first object define
+/// columns; later extra keys are appended as new columns.
+/// Duplicate keys within an object overwrite the current row cell (no OOB drift).
+/// Enforces a 20M-cell cap to prevent O(N^2) sparse-key memory exhaustion.
+pub fn read_json_text(text: str) -> DataFrame fails { FrameError } {
+    let p = JsonParser { s: text.clone(), i: 0 }
+    p.skip_ws()
+    p.expect(91u8)? // [
+    let names: Vec<str> = []
+    let name_idx = Map.new<str, u64>()
+    let colvals: Vec<Vec<str>> = []
+    let colnulls: Vec<Vec<bool>> = []
+    let row_stamp: Vec<u64> = []
+    let nrows: u64 = 0
+    p.skip_ws()
+    if p.peek() == 93u8 { return DataFrame.new() }
+    while true {
+        p.skip_ws()
+        p.expect(123u8)? // {
+        let stamp = nrows + 1
+        p.skip_ws()
+        if p.peek() != 125u8 {
+            while true {
+                p.skip_ws()
+                let key = p.parse_string()?
+                p.skip_ws()
+                p.expect(58u8)? // :
+                let val = p.parse_value()?
+                let ci = name_idx.lookup(key)
+                if ci is Option.None {
+                    if (names.len() + 1) * stamp > 20000000 {
+                        fail FrameError.Parse { at: p.i, msg: "JSON table exceeds 20M cell limit" }
+                    }
+                    let new_idx = names.len()
+                    name_idx.insert(key.clone(), new_idx)
+                    names.push(key.clone())
+                    let vals: Vec<str> = []
+                    let nulls: Vec<bool> = []
+                    for _ in 0..nrows { vals.push(""); nulls.push(true) }
+                    colvals.push(move vals)
+                    colnulls.push(move nulls)
+                    row_stamp.push(0)
+                    ci = Option.Some(new_idx)
+                }
+                let c = ci ?? 0
+                if row_stamp[c] == stamp {
+                    colvals[c][nrows] = val.0.clone()
+                    colnulls[c][nrows] = val.1
+                } else {
+                    colvals[c].push(val.0.clone())
+                    colnulls[c].push(val.1)
+                    row_stamp[c] = stamp
+                }
+                p.skip_ws()
+                if p.peek() == 44u8 { p.i = p.i + 1; continue }
+                break
+            }
+        }
+        p.skip_ws()
+        p.expect(125u8)? // }
+        if names.len() * stamp > 20000000 {
+            fail FrameError.Parse { at: p.i, msg: "JSON table exceeds 20M cell limit" }
+        }
+        for c in 0..names.len() {
+            if row_stamp[c] != stamp {
+                colvals[c].push("")
+                colnulls[c].push(true)
+                row_stamp[c] = stamp
+            }
+        }
+        nrows = nrows + 1
+        p.skip_ws()
+        if p.peek() == 44u8 { p.i = p.i + 1; continue }
+        break
+    }
+    p.skip_ws()
+    p.expect(93u8)? // ]
+    let df = DataFrame.new()
+    for c in 0..names.len() {
+        df.add_col(names[c], move std.mem.take(mut colvals[c]), move std.mem.take(mut colnulls[c]))
+    }
+    df
+}
+
+pub fn index_of(list: Vec<str>, want: str) -> Option<u64> {
+    for i in 0..list.len() { if list[i] == want { return Option.Some(i) } }
+    Option.None
+}
+
+pub struct JsonParser { s: str, i: u64 }
+
+pub fn JsonParser.peek(p: JsonParser) -> u8 {
+    if p.i < p.s.len() { p.s.byte(p.i) } else { 0u8 }
+}
+
+pub fn JsonParser.skip_ws(mut p: JsonParser) {
+    while p.i < p.s.len() {
+        let c = p.s.byte(p.i)
+        if c == 32u8 || c == 9u8 || c == 10u8 || c == 13u8 { p.i = p.i + 1 } else { return }
+    }
+}
+
+pub fn JsonParser.expect(mut p: JsonParser, c: u8) -> () fails { FrameError } {
+    if p.peek() != c { fail FrameError.Parse { at: p.i, msg: "unexpected JSON character" } }
+    p.i = p.i + 1
+}
+
+pub fn JsonParser.parse_string(mut p: JsonParser) -> str fails { FrameError } {
+    p.expect(34u8)?
+    let b = std.bytes.Bytes.new()
+    while p.i < p.s.len() {
+        let c = p.s.byte(p.i)
+        p.i = p.i + 1
+        if c == 34u8 { return b.to_str() ?? fail FrameError.Parse { at: p.i, msg: "bad UTF-8 in JSON string" } }
+        if c == 92u8 && p.i < p.s.len() {
+            let e = p.s.byte(p.i)
+            p.i = p.i + 1
+            if e == 110u8 { b.push_byte(10u8) }
+            else if e == 116u8 { b.push_byte(9u8) }
+            else if e == 114u8 { b.push_byte(13u8) }
+            else if e == 98u8 { b.push_byte(8u8) }
+            else if e == 102u8 { b.push_byte(12u8) }
+            else if e == 117u8 {
+                // \uXXXX -> full UTF-8 (BMP, incl. ₹ \u20b9)
+                let code: u64 = 0
+                for _ in 0..4 {
+                    if p.i < p.s.len() { code = code * 16 + hex_val(p.s.byte(p.i)); p.i = p.i + 1 }
+                }
+                if code < 128 {
+                    b.push_byte(code.to_u8())
+                } else if code < 2048 {
+                    b.push_byte((192 + code / 64).to_u8())
+                    b.push_byte((128 + code % 64).to_u8())
+                } else {
+                    b.push_byte((224 + code / 4096).to_u8())
+                    b.push_byte((128 + (code / 64) % 64).to_u8())
+                    b.push_byte((128 + code % 64).to_u8())
+                }
+            } else { b.push_byte(e) }
+        } else {
+            b.push_byte(c)
+        }
+    }
+    fail FrameError.Parse { at: p.i, msg: "unterminated JSON string" }
+}
+
+fn hex_val(c: u8) -> u64 {
+    if is_digit(c) { return (c - 48u8).to_u64() }
+    if c >= 97u8 && c <= 102u8 { return (c - 87u8).to_u64() }
+    if c >= 65u8 && c <= 70u8 { return (c - 55u8).to_u64() }
+    0
+}
+
+/// Returns (text, is_null). Numbers/bools keep literal text.
+pub fn JsonParser.parse_value(mut p: JsonParser) -> (str, bool) fails { FrameError } {
+    p.skip_ws()
+    let c = p.peek()
+    if c == 34u8 { return (p.parse_string()?, false) }
+    let start = p.i
+    while p.i < p.s.len() {
+        let ch = p.s.byte(p.i)
+        if ch == 44u8 || ch == 125u8 || ch == 93u8 || ch == 32u8 || ch == 10u8 || ch == 13u8 || ch == 9u8 { break }
+        p.i = p.i + 1
+    }
+    if start == p.i { fail FrameError.Parse { at: p.i, msg: "missing JSON value" } }
+    let lit = p.s[start..p.i].clone()
+    if lit == "null" { return ("", true) }
+    (lit, false)
+}

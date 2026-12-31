@@ -1,0 +1,226 @@
+namespace bloodflow
+
+// Built-in Streamable HTTP MCP JSON-RPC 2.0 server (`POST /mcp`).
+// Exposes saved BloodFlow automations as discoverable MCP tools so Muse,
+// Claude, OpenCode, or Antigravity can list and trigger workflows on a
+// Raspberry Pi, Mac Mini, or hosted VM with zero extra bridge processes.
+
+pub fn saved_workflows_summary(folder_filter: str) -> Vec<Json> needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    let dir = "${data_dir()}/workflows"
+    let (ok, stdout, _err) = run_capture(["sh", "-c", "ls -1 \"$$1\" 2>/dev/null || true", "_", dir.clone()])
+    let want_folder = ascii_lower(folder_filter.trim())
+    let out: Vec<Json> = []
+    if !ok { return out }
+    let lines = stdout.lines()
+    for i in 0..lines.len() {
+        let f = lines[i].trim()
+        if f.ends_with(".json") && f.len() > 5 {
+            let slug = f[0..f.len() - 5].clone()
+            if !safe_webhook_name(slug) { continue }
+            let raw = std.sys.Fs.read_text("$dir/$slug.json") ?? ""
+            let (doc, perr) = parse_json_checked(raw)
+            if perr.len() > 0 { continue }
+            let folder = json_get_str(doc, "folder", "")
+            if want_folder.len() > 0 && ascii_lower(folder.trim()) != want_folder { continue }
+            let wf = parse_workflow(doc)
+            let perms = workflow_permissions(wf)
+            let pjson: Vec<Json> = []
+            for pi in 0..perms.len() { pjson.push(Json.Str { v: perms[pi].clone() }) }
+            out.push(Json.Obj { v: [
+                Pair { k: "slug", v: Json.Str { v: slug } },
+                Pair { k: "name", v: Json.Str { v: json_get_str(doc, "name", wf.name) } },
+                Pair { k: "folder", v: Json.Str { v: folder } },
+                Pair { k: "description", v: Json.Str { v: json_get_str(doc, "description", "") } },
+                Pair { k: "nodeCount", v: Json.Num { v: wf.nodes.len().to_f64() } },
+                Pair { k: "permissions", v: Json.Arr { v: pjson } },
+            ] })
+        }
+    }
+    out
+}
+
+pub fn run_saved_workflow_by_slug(slug: str, trigger_input: Json) -> (u64, str) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, bloodflow.Libc } {
+    if !safe_webhook_name(slug) {
+        return (400, "{\"status\":\"error\",\"error\":\"invalid workflow slug\"}")
+    }
+    let wf_path = "${data_dir()}/workflows/$slug.json"
+    let txt = std.sys.Fs.read_text(wf_path) ?? ""
+    if txt.trim().len() == 0 {
+        return (404, "{\"status\":\"error\",\"error\":\"workflow not found: $slug\"}")
+    }
+    let (doc, jerr) = parse_json_checked(txt)
+    if jerr.len() > 0 {
+        return (500, json_err_body("error", "saved workflow JSON invalid: $jerr"))
+    }
+    let serr = validate_workflow_json(doc)
+    if serr.len() > 0 {
+        return (500, json_err_body("error", "saved workflow schema invalid: $serr"))
+    }
+    let result = execute_workflow(parse_workflow(doc), trigger_input)
+    (200, run_result_encode(result))
+}
+
+fn mcp_ok_resp(id: Json, result: Json) -> str {
+    json_encode(Json.Obj { v: [
+        Pair { k: "jsonrpc", v: Json.Str { v: "2.0" } },
+        Pair { k: "id", v: json_clone(id) },
+        Pair { k: "result", v: json_clone(result) },
+    ] })
+}
+
+fn mcp_err_resp(id: Json, code: f64, msg: str) -> str {
+    json_encode(Json.Obj { v: [
+        Pair { k: "jsonrpc", v: Json.Str { v: "2.0" } },
+        Pair { k: "id", v: json_clone(id) },
+        Pair { k: "error", v: Json.Obj { v: [
+            Pair { k: "code", v: Json.Num { v: code } },
+            Pair { k: "message", v: Json.Str { v: msg.clone() } },
+        ] } },
+    ] })
+}
+
+fn mcp_tools_list_json() -> Json {
+    let t_list = Json.Obj { v: [
+        Pair { k: "name", v: Json.Str { v: "list_workflows" } },
+        Pair { k: "description", v: Json.Str { v: "List all saved BloodFlow automation workflows (with slug, folder, description, node count, and permissions). Call this first to see which automations exist." } },
+        Pair { k: "inputSchema", v: Json.Obj { v: [
+            Pair { k: "type", v: Json.Str { v: "object" } },
+            Pair { k: "properties", v: Json.Obj { v: [
+                Pair { k: "folder", v: Json.Obj { v: [
+                    Pair { k: "type", v: Json.Str { v: "string" } },
+                    Pair { k: "description", v: Json.Str { v: "Optional folder name filter (e.g. 'Home Automation' or 'Data Pipelines')." } },
+                ] } },
+            ] } },
+        ] } },
+    ] }
+    let t_run = Json.Obj { v: [
+        Pair { k: "name", v: Json.Str { v: "run_workflow" } },
+        Pair { k: "description", v: Json.Str { v: "Execute a saved BloodFlow workflow by its slug (e.g. 'daily-digest', 'api-health-check', 'edge-10m-bloodframe-to-xlsx') and return its output and step logs." } },
+        Pair { k: "inputSchema", v: Json.Obj { v: [
+            Pair { k: "type", v: Json.Str { v: "object" } },
+            Pair { k: "properties", v: Json.Obj { v: [
+                Pair { k: "slug", v: Json.Obj { v: [
+                    Pair { k: "type", v: Json.Str { v: "string" } },
+                    Pair { k: "description", v: Json.Str { v: "Workflow slug from list_workflows." } },
+                ] } },
+                Pair { k: "input", v: Json.Obj { v: [
+                    Pair { k: "type", v: Json.Str { v: "object" } },
+                    Pair { k: "description", v: Json.Str { v: "Optional JSON trigger payload passed into the workflow." } },
+                ] } },
+            ] } },
+            Pair { k: "required", v: Json.Arr { v: [Json.Str { v: "slug" }] } },
+        ] } },
+    ] }
+    let t_hist = Json.Obj { v: [
+        Pair { k: "name", v: Json.Str { v: "get_recent_runs" } },
+        Pair { k: "description", v: Json.Str { v: "Return recent BloodFlow workflow execution history (status, workflow name, and output preview)." } },
+        Pair { k: "inputSchema", v: Json.Obj { v: [
+            Pair { k: "type", v: Json.Str { v: "object" } },
+            Pair { k: "properties", v: Json.Obj { v: [
+                Pair { k: "limit", v: Json.Obj { v: [
+                    Pair { k: "type", v: Json.Str { v: "number" } },
+                    Pair { k: "description", v: Json.Str { v: "Maximum number of recent runs to return (1-50, default 10)." } },
+                ] } },
+            ] } },
+        ] } },
+    ] }
+    Json.Obj { v: [Pair { k: "tools", v: Json.Arr { v: [t_list, t_run, t_hist] } }] }
+}
+
+fn mcp_tool_result(text: str, is_err: bool) -> Json {
+    Json.Obj { v: [
+        Pair { k: "content", v: Json.Arr { v: [
+            Json.Obj { v: [
+                Pair { k: "type", v: Json.Str { v: "text" } },
+                Pair { k: "text", v: Json.Str { v: text.clone() } },
+            ] },
+        ] } },
+        Pair { k: "isError", v: Json.Bool { v: is_err } },
+    ] }
+}
+
+pub fn handle_mcp_http(body: str) -> (u64, str) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, bloodflow.Libc } {
+    let (doc, jerr) = parse_json_checked(body)
+    if jerr.len() > 0 {
+        return (400, mcp_err_resp(Json.Null, -32700.0, "parse error: $jerr"))
+    }
+    let id = json_get(doc, "id")
+    let method = json_get_str(doc, "method", "")
+    if method.starts_with("notifications/") {
+        return (202, "")
+    }
+    if method == "initialize" {
+        let params = json_get(doc, "params")
+        let req_ver = json_get_str(params, "protocolVersion", "2025-03-26").trim().clone()
+        let proto = if req_ver == "2024-11-05" || req_ver == "2025-03-26" || req_ver == "2025-06-18" { req_ver } else { "2025-03-26" }
+        let init_res = Json.Obj { v: [
+            Pair { k: "protocolVersion", v: Json.Str { v: proto } },
+            Pair { k: "capabilities", v: Json.Obj { v: [Pair { k: "tools", v: Json.Obj { v: [] } }] } },
+            Pair { k: "serverInfo", v: Json.Obj { v: [
+                Pair { k: "name", v: Json.Str { v: "bloodflow" } },
+                Pair { k: "version", v: Json.Str { v: "0.4.0" } },
+            ] } },
+            Pair { k: "instructions", v: Json.Str { v: "BloodFlow edge automation hub. Call list_workflows to discover saved automations, then run_workflow(slug) to execute them." } },
+        ] }
+        return (200, mcp_ok_resp(id, init_res))
+    }
+    if method == "ping" {
+        return (200, mcp_ok_resp(id, Json.Obj { v: [] }))
+    }
+    if method == "tools/list" {
+        return (200, mcp_ok_resp(id, mcp_tools_list_json()))
+    }
+    if method == "tools/call" {
+        let params = json_get(doc, "params")
+        let name = json_get_str(params, "name", "")
+        let args = json_get(params, "arguments")
+        if name == "list_workflows" {
+            let folder = json_get_str(args, "folder", "")
+            let items = saved_workflows_summary(folder)
+            let payload = json_encode(Json.Obj { v: [Pair { k: "workflows", v: Json.Arr { v: items } }] })
+            return (200, mcp_ok_resp(id, mcp_tool_result(payload, false)))
+        }
+        if name == "run_workflow" {
+            let slug = json_get_str(args, "slug", "").trim().clone()
+            if slug.len() == 0 {
+                return (200, mcp_ok_resp(id, mcp_tool_result("{\"error\":\"missing required argument: slug\"}", true)))
+            }
+            let inp = json_get(args, "input")
+            let (st, res_body) = run_saved_workflow_by_slug(slug, inp)
+            return (200, mcp_ok_resp(id, mcp_tool_result(res_body, st != 200)))
+        }
+        if name == "get_recent_runs" {
+            let raw_lim = json_get_num(args, "limit", 10.0)
+            let lim: u64 = if raw_lim < 1.0 { 1 } else if raw_lim > 50.0 { 50 } else { raw_lim.to_u64() }
+            let text = std.sys.Fs.read_text("${data_dir()}/executions.jsonl") ?? ""
+            let rows = text.lines()
+            let start = if rows.len() > lim { rows.len() - lim } else { 0 }
+            let items: Vec<Json> = []
+            for i in start..rows.len() {
+                if rows[i].trim().len() > 0 { items.push(parse_json(rows[i])) }
+            }
+            let payload = json_encode(Json.Obj { v: [Pair { k: "executions", v: Json.Arr { v: items } }] })
+            return (200, mcp_ok_resp(id, mcp_tool_result(payload, false)))
+        }
+        return (200, mcp_err_resp(id, -32602.0, "unknown tool: $name"))
+    }
+    (200, mcp_err_resp(id, -32601.0, "method not found: $method"))
+}
+
+test "mcp initialize and tools/list json-rpc" {
+    provide { std.sys.Host, bloodflow.Libc } {
+        let (st1, b1) = handle_mcp_http("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-03-26\"}}")
+        assert(st1 == 200)
+        assert(b1.contains("\"protocolVersion\":\"2025-03-26\""))
+        assert(b1.contains("\"name\":\"bloodflow\""))
+
+        let (st2, b2) = handle_mcp_http("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\",\"params\":{}}")
+        assert(st2 == 200)
+        assert(b2.contains("\"list_workflows\""))
+        assert(b2.contains("\"run_workflow\""))
+        assert(b2.contains("\"get_recent_runs\""))
+
+        let (st3, _b3) = handle_mcp_http("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}")
+        assert(st3 == 202)
+    }
+}

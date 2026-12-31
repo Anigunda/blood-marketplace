@@ -1,0 +1,1 @@
+{"name":"AI summarize (BYOK)","nodes":[{"id":"a","type":"webhook","name":"Webhook","x":80,"y":160,"params":{"payload":{"text":"Blood is a systems language from Anomaly."}}},{"id":"b","type":"ai","name":"Summarize","x":340,"y":160,"params":{"model":"gpt-4o-mini","prompt":"Summarize in one line: ${text}","credential":"OPENAI_API_KEY"}}],"edges":[{"from":"a","to":"b"}]}

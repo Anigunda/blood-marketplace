@@ -1,0 +1,7 @@
+raw_name,city,raw_amount,contact,joined,pan,clean_name,email,phone_in,amount,joined_iso,pan_ok
+"  aarav   mehta ",Delhi,"Rs. 1,25,000",mail Aarav@Example.COM / 098765 43210,29/12/2026,ABCPE1234F,Aarav Mehta,aarav@example.com,+919876543210,125000,2026-12-29,TRUE
+PRIYA sharma,Mumbai,1.5L,"priya@test.in, +91 98111 22222",5 Jan 2027,AAAPL1234C,Priya Sharma,priya@test.in,+919811122222,150000,2027-01-05,TRUE
+aarav mehta,Delhi,"(2,500)",no contact,31/02/2026,BADPAN,Aarav Mehta,,,-2500,bad date,FALSE
+"  rohit  verma",Delhi,2Cr,call 90000 11111,2026-11-01,CCCPE9999Z,Rohit Verma,,+919000011111,20000000,2026-11-01,TRUE
+,Delhi,75000,,15/10/2026,,unknown,,,75000,2026-10-15,FALSE
+unique_names,4,missing_names,1,delhi_total,20197500,delhi_total_inr,"2,01,97,500",outlier_row5,TRUE,,

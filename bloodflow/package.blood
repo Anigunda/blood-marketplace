@@ -1,0 +1,7 @@
+Package {
+    name: "bloodflow"
+    version: "0.3.0"
+    entry: "bloodflow.main"
+    toolchain: "0.0.25"
+    ffi: Ffi { symbols: ["socket", "setsockopt", "bind", "listen", "accept", "read", "write", "sendto", "close"] }
+}

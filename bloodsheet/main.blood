@@ -1,0 +1,753 @@
+namespace bloodsheet
+
+extern service Libc {
+    fn open(@ptr path: [u8], flags: i32) -> i32 = "open"
+    fn rename(@ptr oldpath: [u8], @ptr newpath: [u8]) -> i32 = "rename"
+    fn socket(domain: i32, ty: i32, proto: i32) -> i32 = "socket"
+    fn setsockopt(fd: i32, level: i32, name: i32, @ptr val: [u8], len: u32) -> i32 = "setsockopt"
+    fn bind(fd: i32, @ptr addr: [u8], len: u32) -> i32 = "bind"
+    fn listen(fd: i32, backlog: i32) -> i32 = "listen"
+    fn accept(fd: i32, @ptr addr: [u8], @ptr len: [u8]) -> i32 = "accept"
+    fn read(fd: i32, @ptr mut buf: [u8], count: u64) -> i64 = "read"
+    fn write(fd: i32, @ptr buf: [u8], count: u64) -> i64 = "write"
+    fn close(fd: i32) -> i32 = "close"
+}
+
+pub fn sample_workbook() -> Workbook {
+    let wb = Workbook.new()
+    let rows = [
+        ["Item", "Qty", "Price", "Total"],
+        ["Coffee", "2", "250", "=B2*C2"],
+        ["Notebook", "5", "120", "=B3*C3"],
+        ["Headphones", "1", "2999", "=B4*C4"],
+        ["", "", "Subtotal", "=SUM(D2:D4)"],
+        ["", "", "Average", "=AVERAGE(D2:D4)"],
+        ["", "", "Max", "=MAX(D2:D4)"],
+    ]
+    for r in 0..rows.len() {
+        for c in 0..rows[r].len() {
+            if rows[r][c].len() > 0 { wb.set_at("Budget", c, r, rows[r][c]) }
+        }
+    }
+    wb.set_at("Notes", 0, 0, "BloodSheet")
+    wb.set_at("Notes", 0, 1, "Excel-compatible spreadsheet in Blood")
+    wb.set_at("Notes", 0, 2, "=CONCAT(A1,\" - \",A2)")
+    wb
+}
+
+fn value_to_json(v: Value) -> Json {
+    match v {
+        Value.Empty => Json.Null,
+        Value.Num { v: n } => if is_finite_f64(n) { Json.Num { v: n } } else { Json.Str { v: "#NUM!" } },
+        Value.Bool { v: b } => Json.Bool { v: b },
+        Value.Text { v: t } => Json.Str { v: t.clone() },
+        Value.Err { code } => Json.Str { v: code.clone() },
+    }
+}
+
+fn cell_json_entry(wb: Workbook, sheet: str, idx: u64, c: u64, r: u64, raw: str, mut ctx: EvalCtx) -> Pair {
+    let value = wb.value_at_ctx(sheet, c, r, mut ctx)
+    let fields: Vec<Pair> = [
+        Pair { k: "raw", v: Json.Str { v: raw.clone() } },
+        Pair { k: "value", v: value_to_json(value) },
+    ]
+    let st_json = wb.style_at_idx(idx, c, r)
+    if st_json.len() > 2 {
+        let (st_doc, serr) = parse_json_checked(st_json)
+        if serr.is_empty() {
+            fields.push(Pair { k: "style", v: st_doc })
+        }
+    }
+    Pair { k: addr_name(c, r), v: Json.Obj { v: fields } }
+}
+
+pub fn workbook_json(wb: Workbook) -> Json {
+    let ctx = EvalCtx.new()
+    let sheets: Vec<Json> = []
+    let names = wb.sheet_names()
+    for s in 0..names.len() {
+        let idx = wb.sheet_index(names[s]) ?? s
+        let cells: Vec<Pair> = []
+        if !wb.sheet_has_dense(idx) {
+            // Sparse fast path: iterate populated cells directly (prevents coordinate-amplification DoS).
+            let keys = wb.sheet_sparse_keys(idx)
+            for k in 0..keys.len() {
+                let rc = parse_addr(keys[k]) ?? continue
+                let raw = wb.raw_at_idx(idx, rc.0, rc.1)
+                let st_json = wb.style_at_idx(idx, rc.0, rc.1)
+                if raw.len() == 0 && st_json.len() == 0 { continue }
+                cells.push(cell_json_entry(wb, names[s], idx, rc.0, rc.1, raw, mut ctx))
+            }
+        } else {
+            let dims = wb.sheet_dims(names[s])
+            for r in 0..dims.1 {
+                for c in 0..dims.0 {
+                    let raw = wb.raw_at_idx(idx, c, r)
+                    let st_json = wb.style_at_idx(idx, c, r)
+                    if raw.len() == 0 && st_json.len() == 0 { continue }
+                    cells.push(cell_json_entry(wb, names[s], idx, c, r, raw, mut ctx))
+                }
+            }
+        }
+        sheets.push(Json.Obj { v: [
+            Pair { k: "name", v: Json.Str { v: names[s].clone() } },
+            Pair { k: "cells", v: Json.Obj { v: cells } },
+        ] })
+    }
+    Json.Obj { v: [
+        Pair { k: "name", v: Json.Str { v: wb.get_name() } },
+        Pair { k: "sheets", v: Json.Arr { v: sheets } },
+    ] }
+}
+
+pub fn workbook_from_json(doc: Json) -> Workbook {
+    let wb = Workbook.new()
+    let wb_name = json_str(json_get(doc, "name"), "")
+    if wb_name.len() > 0 { wb.set_name(wb_name) }
+    let sheets = json_get(doc, "sheets")
+    match sheets {
+        Json.Arr { v } => {
+            for s in 0..v.len() {
+                let name = json_str(json_get(v[s], "name"), "Sheet${s + 1}")
+                let _ = wb.ensure_sheet(name)
+                let cells = json_get(v[s], "cells")
+                match cells {
+                    Json.Obj { v: pairs } => {
+                        for i in 0..pairs.len() {
+                            let raw = match pairs[i].v {
+                                Json.Obj { v: _ } => json_str(json_get(pairs[i].v, "raw"), ""),
+                                _ => json_str(pairs[i].v, ""),
+                            }
+                            wb.set_cell(name, pairs[i].k, raw) ?? ()
+                            match pairs[i].v {
+                                Json.Obj { v: _ } => {
+                                    let st = json_get(pairs[i].v, "style")
+                                    match st {
+                                        Json.Obj { v: spairs } => {
+                                            if spairs.len() > 0 {
+                                                wb.set_style_cell(name, pairs[i].k, json_encode(st)) ?? ()
+                                            }
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        _ => {}
+    }
+    if wb.sheet_names().len() == 0 { return sample_workbook() }
+    wb
+}
+
+fn usage() -> str {
+    "BloodSheet 0.4.0\nUsage:\n  bloodsheet serve [port] [file.csv|workbook.json] [--open] [--no-auth]\n  bloodsheet eval <csv-file|-> [-o <out.csv>]\n  bloodsheet export-xlsx <csv-file> <out.xlsx>\n  bloodsheet demo\n  bloodsheet --version\n"
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } fails { std.sys.IoError, std.Malformed } {
+    provide { std.sys.Host, bloodsheet.Libc } {
+        let args = std.os.args()
+        if args.len() == 0 || args[0] == "help" || args[0] == "--help" || args[0] == "-h" {
+            std.sys.Stdio.write_out(usage())?
+            return 0
+        }
+        if args[0] == "--version" || args[0] == "-V" || args[0] == "version" {
+            std.sys.Stdio.write_out("BloodSheet 0.4.0\n")?
+            return 0
+        }
+        if args[0] == "serve" {
+            let port: u64 = 5679
+            let no_auth = false
+            let open_browser = false
+            let init_file: str = ""
+            for i in 1..args.len() {
+                if args[i] == "--no-auth" {
+                    no_auth = true
+                } else if args[i] == "--open" || args[i] == "-o" {
+                    open_browser = true
+                } else {
+                    let parsed = std.num.parse_u64(args[i]) ?? 0
+                    if parsed > 0 && parsed <= 65535 {
+                        port = parsed
+                    } else if !args[i].starts_with("-") && init_file.is_empty() {
+                        init_file = args[i].clone()
+                    }
+                }
+            }
+            return serve(port.to_u16(), no_auth, open_browser, init_file)?
+        }
+        if args[0] == "demo" {
+            let wb = sample_workbook()
+            std.sys.Stdio.write_out(wb.export_csv("Budget", true))?
+            return 0
+        }
+        if args[0] == "eval" && args.len() > 1 {
+            let in_path = if args[1] == "-" { "/dev/stdin" } else { args[1].clone() }
+            let out_file: str = ""
+            for i in 2..args.len() {
+                if (args[i] == "-o" || args[i] == "--output") && i + 1 < args.len() {
+                    out_file = args[i + 1].clone()
+                }
+            }
+            if !out_file.is_empty() || args[1] == "-" {
+                let text = std.sys.Fs.read_text(in_path)?
+                let wb = Workbook.new()
+                let _ = wb.import_csv_owned("Sheet1", move text) ?? (0, 0)
+                if !out_file.is_empty() {
+                    std.sys.write_text(out_file, wb.export_csv("Sheet1", true))?
+                    std.sys.Stdio.write_out("wrote ${out_file}\n")?
+                    return 0
+                }
+                let dims = wb.sheet_dims("Sheet1")
+                let ctx = EvalCtx.new()
+                let r: u64 = 0
+                while r < dims.1 {
+                    let r1 = std.num.min(r + 8192, dims.1)
+                    std.sys.Stdio.write_out(wb.export_csv_rows("Sheet1", dims.0, r, r1, true, mut ctx))?
+                    r = r1
+                }
+                return 0
+            }
+            return eval_csv_file(in_path)?
+        }
+        if args[0] == "export-xlsx" && args.len() > 2 {
+            let text = std.sys.Fs.read_text(args[1])?
+            let wb = Workbook.new()
+            let _ = wb.import_csv_owned("Sheet1", move text) ?? (0, 0)
+            std.sys.Fs.write(args[2], workbook_xlsx(wb))?
+            std.sys.Stdio.write_out("wrote ${args[2]}\n")?
+            return 0
+        }
+        std.sys.Stdio.eprintln("bloodsheet: unknown command '${args[0]}'")
+        2
+    }
+}
+
+/// CLI eval: stream the file in 64KB chunks when every formula is
+/// row-local (plan scan, then eval scan; the sheet is never stored).
+/// Otherwise dense-import the text and export in row chunks, so the
+/// output string is never held whole either. Localhost/file only.
+pub fn eval_csv_file(path: str) -> u8 needs { std.sys.Stdio, std.sys.Fs, bloodsheet.Libc } fails { std.sys.IoError, std.Malformed } {
+    let plan = stream_plan_file(path)
+    if plan is Option.Some(dims) {
+        if stream_eval_file(path, dims.0, dims.1)? {
+            return 0
+        }
+    }
+    let text = std.sys.Fs.read_text(path)?
+    let wb = Workbook.new()
+    let _ = wb.import_csv_owned("Sheet1", move text) ?? (0, 0)
+    let dims = wb.sheet_dims("Sheet1")
+    let ctx = EvalCtx.new()
+    let r: u64 = 0
+    while r < dims.1 {
+        let r1 = std.num.min(r + 8192, dims.1)
+        std.sys.Stdio.write_out(wb.export_csv_rows("Sheet1", dims.0, r, r1, true, mut ctx))?
+        r = r1
+    }
+    0
+}
+
+fn open_readonly(path: str) -> i32 needs { bloodsheet.Libc } {
+    let bytes = std.bytes.of_str(path)
+    bytes.push(0)
+    Libc.open(bytes, 0)
+}
+
+/// Plan scan over file chunks. .None = use the dense fallback
+/// (ineligible formulas, parse/UTF-8 error, unreadable file, or a
+/// single row over 16MB, where chunk-retry would go quadratic).
+fn stream_plan_file(path: str) -> Option<(u64, u64)> needs { bloodsheet.Libc } {
+    let fd = open_readonly(path)
+    if fd < 0 { return Option.None }
+    let plan = CsvStreamPlan.new()
+    let buf = std.bytes.Bytes.new()
+    let tmp: Vec<u8> = Vec.filled<u8>(65536, 0)
+    let eof = false
+    loop {
+        if !eof && (buf.is_empty() || plan.incomplete()) {
+            let n = Libc.read(fd, mut tmp, 65536)
+            if n < 0 {
+                let _ = Libc.close(fd)
+                return Option.None
+            }
+            if n == 0 { eof = true } else { buf.push_bytes(tmp[0..n.to_u64()]) }
+        }
+        plan.feed(buf.view_of(), eof)
+        let consumed = plan.take_consumed()
+        if consumed > 0 { buf.consume(consumed) }
+        if !plan.eligible || buf.len() > 16777216 {
+            let _ = Libc.close(fd)
+            return Option.None
+        }
+        if eof { break }
+    }
+    let _ = Libc.close(fd)
+    Option.Some((plan.cols, plan.rows))
+}
+
+/// Eval scan over file chunks, writing output as it fills.
+/// False only if the file could not be reopened (nothing written).
+fn stream_eval_file(path: str, cols: u64, rows: u64) -> bool needs { std.sys.Stdio, bloodsheet.Libc } fails { std.sys.IoError } {
+    let fd = open_readonly(path)
+    if fd < 0 { return false }
+    let st = CsvStreamEval.new(cols, rows)
+    let buf = std.bytes.Bytes.new()
+    let tmp: Vec<u8> = Vec.filled<u8>(65536, 0)
+    let eof = false
+    loop {
+        if !eof && (buf.is_empty() || st.incomplete()) {
+            let n = Libc.read(fd, mut tmp, 65536)
+            if n <= 0 { eof = true } else { buf.push_bytes(tmp[0..n.to_u64()]) }
+        }
+        let chunk = st.feed(buf.view_of(), eof)
+        let consumed = st.take_consumed()
+        if consumed > 0 { buf.consume(consumed) }
+        if !chunk.is_empty() {
+            std.sys.Stdio.write_out(chunk)?
+        }
+        if st.finished() { break }
+        if eof && chunk.is_empty() && !st.incomplete() { break }
+    }
+    let _ = Libc.close(fd)
+    true
+}
+
+pub struct HttpResp {
+    pub status: u64
+    pub content_type: str
+    pub extra_headers: str
+    pub body_str: str
+    pub body_bytes: Vec<u8>
+    pub is_binary: bool
+}
+
+fn text_resp(status: u64, content_type: str, body: str) -> HttpResp {
+    HttpResp { status, content_type: content_type.clone(), extra_headers: "", body_str: body.clone(), body_bytes: [], is_binary: false }
+}
+
+fn binary_resp(status: u64, content_type: str, extra_headers: str, move bytes: Vec<u8>) -> HttpResp {
+    HttpResp { status, content_type: content_type.clone(), extra_headers: extra_headers.clone(), body_str: "", body_bytes: move bytes, is_binary: true }
+}
+
+fn generate_token() -> Option<str> needs { bloodsheet.Libc } {
+    let hex = "0123456789abcdef"
+    let fd = open_readonly("/dev/urandom")
+    if fd < 0 { return Option.None }
+    let raw: Vec<u8> = Vec.filled<u8>(16, 0)
+    let n = Libc.read(fd, mut raw, 16)
+    let _ = Libc.close(fd)
+    if n < 16 { return Option.None }
+    let out = ""
+    for i in 0..16 {
+        let b = raw[i].to_u64()
+        out.push(hex[b / 16..b / 16 + 1])
+        out.push(hex[b % 16..b % 16 + 1])
+    }
+    Option.Some(out)
+}
+
+fn ct_eq(a: str, b: str) -> bool {
+    if a.len() != b.len() { return false }
+    let diff: u8 = 0u8
+    for i in 0..a.len() {
+        diff = diff | (a.byte(i) ^ b.byte(i))
+    }
+    diff == 0u8
+}
+
+fn atomic_write_workbook(encoded: str) needs { std.sys.Fs, bloodsheet.Libc } {
+    std.sys.Fs.make_dir_all("data") ?? ()
+    let tmp = "data/.workbook.json.tmp"
+    let ok = true
+    std.sys.write_text(tmp, encoded) ?? { ok = false }
+    if ok {
+        let a = std.bytes.of_str(tmp)
+        a.push(0)
+        let b = std.bytes.of_str("data/workbook.json")
+        b.push(0)
+        let _ = Libc.rename(a, b)
+    }
+}
+
+fn load_initial_workbook(init_file: str) -> Workbook needs { std.sys.Fs } {
+    if !init_file.is_empty() {
+        let text = std.sys.Fs.read_text(init_file) ?? ""
+        if !text.is_empty() {
+            if lower_str(init_file).ends_with(".json") {
+                let (doc, err) = parse_json_checked(text)
+                if err.is_empty() { return workbook_from_json(doc) }
+            } else {
+                let wb = Workbook.new()
+                let _ = wb.import_csv_owned("Sheet1", move text) ?? (0, 0)
+                if wb.sheet_names().len() > 0 { return wb }
+            }
+        }
+    }
+    // Auto-restore previously saved workbook if present.
+    let saved = std.sys.Fs.read_text("data/workbook.json") ?? ""
+    if !saved.is_empty() {
+        let (doc, err) = parse_json_checked(saved)
+        if err.is_empty() { return workbook_from_json(doc) }
+    }
+    sample_workbook()
+}
+
+fn write_all_bytes(fd: i32, data: [u8]) needs { bloodsheet.Libc } {
+    let off: u64 = 0
+    while off < data.len() {
+        let n = Libc.write(fd, data[off..data.len()], data.len() - off)
+        if n <= 0 { return }
+        off += n.to_u64()
+    }
+}
+
+fn write_all_str(fd: i32, s: str) needs { bloodsheet.Libc } {
+    let bytes = std.bytes.of_str(s)
+    write_all_bytes(fd, bytes)
+}
+
+fn apply_socket_timeouts(fd: i32) needs { bloodsheet.Libc } {
+    // 10s struct timeval (64-bit LE Linux & macOS: tv_sec=10, tv_usec=0).
+    let tv: Vec<u8> = [10, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    let one: Vec<u8> = [1, 0, 0, 0]
+    // TCP_NODELAY (IPPROTO_TCP=6, TCP_NODELAY=1 on both Linux and macOS)
+    let _ = Libc.setsockopt(fd, 6, 1, one, 4)
+    // macOS SO_NOSIGPIPE (SOL_SOCKET=65535, SO_NOSIGPIPE=0x1022=4130) prevents SIGPIPE crash on client disconnect
+    let _ = Libc.setsockopt(fd, 65535, 4130, one, 4)
+    // Linux SOL_SOCKET=1, SO_RCVTIMEO=20, SO_SNDTIMEO=21
+    let _ = Libc.setsockopt(fd, 1, 20, tv, 16)
+    let _ = Libc.setsockopt(fd, 1, 21, tv, 16)
+    // macOS SOL_SOCKET=0xffff (65535), SO_RCVTIMEO=0x1006 (4102), SO_SNDTIMEO=0x1005 (4101)
+    let _ = Libc.setsockopt(fd, 65535, 4102, tv, 16)
+    let _ = Libc.setsockopt(fd, 65535, 4101, tv, 16)
+}
+
+pub fn serve(port: u16, no_auth: bool, open_browser: bool, init_file: str) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, bloodsheet.Libc } fails { std.sys.IoError } {
+    let token = if no_auth {
+        ""
+    } else {
+        let env_tok = std.sys.Env.var("BLOODSHEET_TOKEN") ?? ""
+        if env_tok.len() > 0 {
+            env_tok
+        } else {
+            let gen = generate_token()
+            match gen {
+                Option.Some(t) => t,
+                Option.None => {
+                    std.sys.Stdio.eprintln("bloodsheet: failed to read CSPRNG /dev/urandom; refusing to start with weak token")
+                    return 1
+                }
+            }
+        }
+    }
+    let fd = Libc.socket(2, 1, 0)
+    if fd < 0 { return 1 }
+    let one: Vec<u8> = [1, 0, 0, 0]
+    // SO_REUSEADDR on Linux (1, 2) and macOS (65535, 4)
+    let _ = Libc.setsockopt(fd, 1, 2, one, 4)
+    let _ = Libc.setsockopt(fd, 65535, 4, one, 4)
+    let hi = (port / 256).to_u8()
+    let lo = (port % 256).to_u8()
+    let addr_linux: Vec<u8> = [2, 0, hi, lo, 127, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0]
+    let bound = Libc.bind(fd, addr_linux, 16)
+    if bound < 0 {
+        let addr_darwin: Vec<u8> = [16, 2, hi, lo, 127, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0]
+        bound = Libc.bind(fd, addr_darwin, 16)
+    }
+    if bound < 0 {
+        std.sys.Stdio.write_out("bind failed on port $port\n")?
+        let _ = Libc.close(fd)
+        return 1
+    }
+    if Libc.listen(fd, 64) < 0 {
+        let _ = Libc.close(fd)
+        return 1
+    }
+    let url = if token.len() > 0 { "http://127.0.0.1:$port/#token=$token" } else { "http://127.0.0.1:$port" }
+    if token.len() > 0 {
+        std.sys.Stdio.write_out("BloodSheet serving $url\n")?
+    } else {
+        std.sys.Stdio.write_out("BloodSheet serving $url (auth disabled)\n")?
+    }
+    if open_browser {
+        let cmd = std.sys.command("sh")
+        std.sys.arg(mut cmd, "-c")
+        std.sys.arg(mut cmd, "(open \"$$1\" || xdg-open \"$$1\") >/dev/null 2>&1 &")
+        std.sys.arg(mut cmd, "_")
+        std.sys.arg(mut cmd, url)
+        try {
+            let _ = std.sys.Process.run(cmd)?
+        } catch {
+            std.sys.IoError { .. } => (),
+            std.sys.Nonzero { .. } => (),
+        }
+    }
+    let wb = load_initial_workbook(init_file)
+    loop {
+        let peer: Vec<u8> = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+        let peer_len: Vec<u8> = [16, 0, 0, 0]
+        let client = Libc.accept(fd, peer, peer_len)
+        if client < 0 { continue }
+        apply_socket_timeouts(client)
+        wb = handle_client(client, move wb, token)
+        let _ = Libc.close(client)
+        if fd < 0 { break }
+    }
+    0
+}
+
+fn find_header_end(buf: [u8]) -> Option<(u64, u64)> {
+    if buf.len() < 2 { return Option.None }
+    for i in 0..buf.len() {
+        if i + 3 < buf.len() && buf[i] == 13 && buf[i + 1] == 10 && buf[i + 2] == 13 && buf[i + 3] == 10 {
+            return Option.Some((i, 4))
+        }
+        if i + 1 < buf.len() && buf[i] == 10 && buf[i + 1] == 10 {
+            return Option.Some((i, 2))
+        }
+    }
+    Option.None
+}
+
+fn get_header_value(headers: str, want_lower: str) -> str {
+    let lines = headers.split("\n")
+    for i in 1..lines.len() {
+        let line = lines[i].trim()
+        let colon = line.find(":") ?? 0
+        if colon == 0 { continue }
+        let name = lower_str(line[0..colon].trim())
+        if name == want_lower {
+            return line[colon + 1..line.len()].trim().clone()
+        }
+    }
+    ""
+}
+
+fn is_json_content_type(ct: str) -> bool {
+    let semi = ct.find(";") ?? ct.len()
+    let essence = lower_str(ct[0..semi].trim())
+    essence == "application/json"
+}
+
+fn valid_loopback_host(host: str) -> bool {
+    if host.is_empty() { return false }
+    let h = lower_str(host)
+    h == "localhost" || h.starts_with("localhost:") || h == "127.0.0.1" || h.starts_with("127.0.0.1:") || h == "[::1]" || h.starts_with("[::1]:")
+}
+
+fn valid_origin(headers: str) -> bool {
+    let sfs = lower_str(get_header_value(headers, "sec-fetch-site"))
+    if sfs == "cross-site" { return false }
+    let orig = lower_str(get_header_value(headers, "origin"))
+    if orig.is_empty() { return true }
+    orig.starts_with("http://127.0.0.1") || orig.starts_with("http://localhost") || orig.starts_with("http://[::1]")
+}
+
+fn query_param(raw_path: str, key: str) -> str {
+    let q = raw_path.find("?") ?? raw_path.len()
+    if q + 1 >= raw_path.len() { return "" }
+    let qs = raw_path[q + 1..raw_path.len()].clone()
+    let parts = qs.split("&")
+    let prefix = "${key}="
+    for i in 0..parts.len() {
+        if parts[i].starts_with(prefix) {
+            return parts[i][prefix.len()..parts[i].len()].clone()
+        }
+    }
+    ""
+}
+
+pub fn handle_client(client: i32, move wb: Workbook, token: str) -> Workbook needs { std.sys.Fs, std.sys.Clock, bloodsheet.Libc } {
+    let max_bytes: u64 = 1048576
+    let start_ms = std.sys.Clock.now() / 1000000
+    let acc = std.bytes.Bytes.new()
+    let chunk: Vec<u8> = Vec.filled<u8>(8192, 0)
+    let hdr_end: u64 = 0
+    let sep_len: u64 = 0
+    let have_hdr = false
+    let content_len: u64 = 0
+    let too_large = false
+    let bad_framing = false
+    loop {
+        let now_ms = std.sys.Clock.now() / 1000000
+        if now_ms > start_ms + 30000 { break }
+        let n = Libc.read(client, mut chunk, 8192)
+        if n <= 0 { break }
+        let nu = n.to_u64()
+        if acc.len() + nu > max_bytes + 16384 {
+            too_large = true
+            break
+        }
+        acc.push_bytes(chunk[0..nu])
+        if !have_hdr {
+            let found = find_header_end(acc.view_of())
+            if found is Option.Some(pair) {
+                have_hdr = true
+                hdr_end = pair.0
+                sep_len = pair.1
+                let hdr_text = acc.to_str_range(0, hdr_end) ?? ""
+                let te = get_header_value(hdr_text, "transfer-encoding")
+                if !te.is_empty() {
+                    bad_framing = true
+                    break
+                }
+                let cl_str = get_header_value(hdr_text, "content-length")
+                if !cl_str.is_empty() {
+                    let parsed_cl = std.num.parse_u64(cl_str) ?? 18446744073709551615
+                    if parsed_cl == 18446744073709551615 {
+                        bad_framing = true
+                        break
+                    }
+                    content_len = parsed_cl
+                }
+                if content_len > max_bytes {
+                    too_large = true
+                    break
+                }
+            } else if acc.len() > 16384 {
+                too_large = true
+                break
+            }
+        }
+        if have_hdr && acc.len() >= hdr_end + sep_len + content_len {
+            break
+        }
+    }
+    if too_large {
+        send_response(client, text_resp(413, "application/json", "{\"error\":\"payload too large (max 1 MB)\"}"))
+        return wb
+    }
+    if bad_framing {
+        send_response(client, text_resp(400, "application/json", "{\"error\":\"unsupported transfer-encoding or invalid content-length\"}"))
+        return wb
+    }
+    if acc.is_empty() || !have_hdr || acc.len() < hdr_end + sep_len + content_len { return wb }
+    let headers = acc.to_str_range(0, hdr_end) ?? ""
+    let body = if content_len > 0 {
+        acc.to_str_range(hdr_end + sep_len, hdr_end + sep_len + content_len) ?? ""
+    } else { "" }
+    let (resp, next) = route_parsed(headers, body, move wb, token)
+    send_response(client, resp)
+    next
+}
+
+fn send_response(client: i32, resp: HttpResp) needs { bloodsheet.Libc } {
+    let reason = if resp.status == 200 { "OK" }
+        else if resp.status == 400 { "Bad Request" }
+        else if resp.status == 401 { "Unauthorized" }
+        else if resp.status == 403 { "Forbidden" }
+        else if resp.status == 413 { "Payload Too Large" }
+        else if resp.status == 415 { "Unsupported Media Type" }
+        else { "Not Found" }
+    let cl = if resp.is_binary { resp.body_bytes.len() } else { resp.body_str.len() }
+    let hdr = "HTTP/1.1 ${resp.status} $reason\r\nContent-Type: ${resp.content_type}\r\nContent-Length: $cl\r\nConnection: close\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nReferrer-Policy: no-referrer\r\nContent-Security-Policy: default-src 'self'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src 'self' data:; connect-src 'self'\r\n${resp.extra_headers}\r\n"
+    write_all_str(client, hdr)
+    if resp.is_binary {
+        write_all_bytes(client, resp.body_bytes)
+    } else if resp.body_str.len() > 0 {
+        write_all_str(client, resp.body_str)
+    }
+}
+
+pub fn route(request: str, move wb: Workbook, token: str) -> (HttpResp, Workbook) needs { std.sys.Fs, bloodsheet.Libc } {
+    let headers = request_headers(request)
+    let body = request_body(request)
+    route_parsed(headers, body, move wb, token)
+}
+
+pub fn route_parsed(headers: str, body: str, move wb: Workbook, token: str) -> (HttpResp, Workbook) needs { std.sys.Fs, bloodsheet.Libc } {
+    let nl = headers.find("\n") ?? headers.len()
+    let first = headers[0..nl].trim()
+    if first.is_empty() { return (text_resp(400, "text/plain", "bad request"), wb) }
+    let parts = first.split(" ")
+    if parts.len() < 2 { return (text_resp(400, "text/plain", "bad request"), wb) }
+    let method = parts[0]
+    let raw_path = parts[1]
+    let q = raw_path.find("?") ?? raw_path.len()
+    let path = raw_path[0..q]
+    let host = get_header_value(headers, "host")
+    if !valid_loopback_host(host) {
+        return (text_resp(403, "application/json", "{\"error\":\"forbidden host\"}"), wb)
+    }
+    if method == "GET" && (path == "/" || path == "/index.html") {
+        return (text_resp(200, "text/html; charset=utf-8", ui_html()), wb)
+    }
+    if method == "GET" && path == "/api/health" {
+        return (text_resp(200, "application/json", "{\"status\":\"ok\",\"app\":\"BloodSheet\",\"version\":\"0.3.0\"}"), wb)
+    }
+    if token.len() > 0 {
+        let auth = get_header_value(headers, "authorization")
+        let want = "Bearer $token"
+        if !ct_eq(auth, want) {
+            return (text_resp(401, "application/json", "{\"error\":\"unauthorized\"}"), wb)
+        }
+    }
+    if method == "POST" {
+        if !valid_origin(headers) {
+            return (text_resp(403, "application/json", "{\"error\":\"cross-origin request blocked\"}"), wb)
+        }
+        let ct = get_header_value(headers, "content-type")
+        if !is_json_content_type(ct) {
+            return (text_resp(415, "application/json", "{\"error\":\"Content-Type must be application/json\"}"), wb)
+        }
+    }
+    if method == "GET" && path == "/api/workbook" {
+        return (text_resp(200, "application/json", json_encode(workbook_json(wb))), wb)
+    }
+    if method == "POST" && path == "/api/workbook" {
+        let (doc, perr) = parse_json_checked(body)
+        if perr.len() > 0 {
+            return (text_resp(400, "application/json", json_encode(Json.Obj { v: [Pair { k: "error", v: Json.Str { v: perr } }] })), wb)
+        }
+        let next = workbook_from_json(doc)
+        let encoded = json_encode(workbook_json(next))
+        atomic_write_workbook(encoded)
+        return (text_resp(200, "application/json", encoded), next)
+    }
+    if method == "POST" && path == "/api/eval" {
+        let (doc, perr) = parse_json_checked(body)
+        if perr.len() > 0 {
+            return (text_resp(400, "application/json", json_encode(Json.Obj { v: [Pair { k: "error", v: Json.Str { v: perr } }] })), wb)
+        }
+        let sheet = json_str(json_get(doc, "sheet"), "Sheet1")
+        let formula = json_str(json_get(doc, "formula"), "")
+        let value = wb.eval_formula(sheet, formula)
+        let out = Json.Obj { v: [Pair { k: "value", v: value_to_json(value) }] }
+        return (text_resp(200, "application/json", json_encode(out)), wb)
+    }
+    if method == "GET" && path == "/api/export.csv" {
+        let names = wb.sheet_names()
+        let req_sheet = query_param(raw_path, "sheet")
+        let sheet = if !req_sheet.is_empty() && wb.sheet_index(req_sheet).is_some() {
+            req_sheet
+        } else if names.len() > 0 { names[0].clone() } else { "Sheet1" }
+        return (text_resp(200, "text/csv; charset=utf-8", wb.export_csv(sheet, true)), wb)
+    }
+    if method == "GET" && path == "/api/export.xlsx" {
+        let bytes = workbook_xlsx(wb)
+        return (binary_resp(200, "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", "Content-Disposition: attachment; filename=\"bloodsheet.xlsx\"\r\n", move bytes), wb)
+    }
+    (text_resp(404, "application/json", "{\"error\":\"not found\"}"), wb)
+}
+
+pub fn request_headers(request: str) -> str {
+    let idx = request.find("\r\n\r\n") ?? 0
+    if idx > 0 { return request[0..idx].clone() }
+    let idx2 = request.find("\n\n") ?? 0
+    if idx2 > 0 { return request[0..idx2].clone() }
+    request.clone()
+}
+
+pub fn request_body(request: str) -> str {
+    let idx = request.find("\r\n\r\n") ?? 0
+    if idx > 0 { return request[idx + 4..request.len()].clone() }
+    let idx2 = request.find("\n\n") ?? 0
+    if idx2 > 0 { return request[idx2 + 2..request.len()].clone() }
+    ""
+}

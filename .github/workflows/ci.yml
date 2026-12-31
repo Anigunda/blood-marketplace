@@ -1,0 +1,64 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  verify:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-14]
+    runs-on: ${{ matrix.os }}
+    env:
+      BLOOD_VERSION: "0.0.25"
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js (for UI JS tests)
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Install Blood 0.0.25
+        shell: bash
+        run: |
+          curl -fsSLO https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh
+          sh install.sh
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+          "$HOME/.blood/bin/blood" --version
+
+      - name: Verify embedded UIs are up to date
+        shell: bash
+        run: |
+          python3 bloodflow/scripts/embed.py
+          python3 bloodsheet/scripts/embed.py
+          node bloodsheet/tests/ui_js_test.mjs
+
+      - name: Static check (blood check)
+        shell: bash
+        run: make check
+
+      - name: Unit tests (blood test)
+        shell: bash
+        run: make test
+
+      - name: Build native release binaries
+        shell: bash
+        run: make build
+
+      - name: Integration tests
+        shell: bash
+        run: make integration
+
+      - name: Security & edge-case tests
+        shell: bash
+        run: make security-test
+
+      - name: Report binary sizes
+        shell: bash
+        run: |
+          ls -lh bloodflow/bloodflow bloodsheet/bloodsheet bloodframe/bloodframe

@@ -1,0 +1,25 @@
+# Compiled native binaries
+bloodflow/bloodflow
+bloodsheet/bloodsheet
+bloodframe/bloodframe
+scripts/rss_timer
+
+# Runtime data, local workflows, vaults & execution logs (never commit personal data or secrets!)
+data/
+bloodflow/data/
+bloodsheet/data/
+bloodframe/data/
+*.enc
+credentials.json
+MEMORY.md
+
+# Packaging, macOS app bundles & temp outputs
+dist/
+macos-apps/build/
+*.dmg
+*.app/
+*.tar.gz
+*.zip
+__pycache__/
+*.pyc
+.DS_Store

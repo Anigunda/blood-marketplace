@@ -1,0 +1,6 @@
+# Optional auto-HTTPS reverse proxy for a hosted Linux VM / VPS (install Caddy: apt install caddy).
+# Also set BLOODFLOW_ALLOWED_HOSTS=flow.yourdomain.com in /etc/bloodflow.env and restart bloodflow.
+
+flow.yourdomain.com {
+    reverse_proxy 127.0.0.1:5678
+}

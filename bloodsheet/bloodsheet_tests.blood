@@ -1,0 +1,521 @@
+namespace bloodsheet
+
+fn num_of(v: Value) -> f64 {
+    match v {
+        Value.Num { v: n } => n,
+        _ => 0.0 - 999999.0,
+    }
+}
+
+fn text_of(v: Value) -> str {
+    value_to_text(v)
+}
+
+fn demo() -> Workbook {
+    let wb = Workbook.new()
+    wb.set_at("Sheet1", 0, 0, "10")
+    wb.set_at("Sheet1", 0, 1, "20")
+    wb.set_at("Sheet1", 0, 2, "30")
+    wb.set_at("Sheet1", 1, 0, "apple")
+    wb.set_at("Sheet1", 1, 1, "banana")
+    wb.set_at("Sheet1", 1, 2, "cherry")
+    wb.set_at("Sheet1", 2, 0, "1.5")
+    wb.set_at("Sheet1", 2, 1, "2.5")
+    wb.set_at("Sheet1", 2, 2, "3.5")
+    wb
+}
+
+test "addresses round trip" {
+    assert col_name(0) == "A"
+    assert col_name(25) == "Z"
+    assert col_name(26) == "AA"
+    assert col_name(27) == "AB"
+    assert addr_name(1, 11) == "B12"
+    let rc = parse_addr("$$b$$12")?
+    assert rc.0 == 1 && rc.1 == 11
+    let bad = try parse_addr("12B")
+    assert bad.is_err()
+    let zero = try parse_addr("A0")
+    assert zero.is_err()
+}
+
+test "arithmetic and precedence" {
+    let wb = demo()
+    assert num_of(wb.eval_formula("Sheet1", "=1+2*3")) == 7.0
+    assert num_of(wb.eval_formula("Sheet1", "=(1+2)*3")) == 9.0
+    assert num_of(wb.eval_formula("Sheet1", "=10/4")) == 2.5
+    assert num_of(wb.eval_formula("Sheet1", "=10-3-2")) == 5.0
+    assert num_of(wb.eval_formula("Sheet1", "=-5+3")) == 0.0 - 2.0
+    assert num_of(wb.eval_formula("Sheet1", "=--5")) == 5.0
+    assert num_of(wb.eval_formula("Sheet1", "=50%")) == 0.5
+    assert num_of(wb.eval_formula("Sheet1", "=.5*4")) == 2.0
+    assert num_of(wb.eval_formula("Sheet1", "=1e3+1")) == 1001.0
+}
+
+test "power is right associative" {
+    let wb = demo()
+    assert num_of(wb.eval_formula("Sheet1", "=2^3")) == 8.0
+    assert num_of(wb.eval_formula("Sheet1", "=2^3^2")) == 512.0
+    assert num_of(wb.eval_formula("Sheet1", "=2^-2")) == 0.25
+    assert num_of(wb.eval_formula("Sheet1", "=9^0.5")) == 3.0
+}
+
+test "cell refs and formula cells" {
+    let wb = demo()
+    wb.set_cell("Sheet1", "D1", "=A1+A2*2")?
+    assert num_of(wb.cell_value("Sheet1", "D1")) == 50.0
+    assert num_of(wb.eval_formula("Sheet1", "=$$A$$1+$$a2")) == 30.0
+    assert text_of(wb.eval_formula("Sheet1", "=B2")) == "banana"
+    assert wb.cell_value("Sheet1", "Z9") is Value.Empty
+    assert num_of(wb.eval_formula("Sheet1", "=Z9+5")) == 5.0
+}
+
+test "comparisons" {
+    let wb = demo()
+    assert text_of(wb.eval_formula("Sheet1", "=1<2")) == "TRUE"
+    assert text_of(wb.eval_formula("Sheet1", "=2<=2")) == "TRUE"
+    assert text_of(wb.eval_formula("Sheet1", "=3>4")) == "FALSE"
+    assert text_of(wb.eval_formula("Sheet1", "=3>=3")) == "TRUE"
+    assert text_of(wb.eval_formula("Sheet1", "=1=1.0")) == "TRUE"
+    assert text_of(wb.eval_formula("Sheet1", "=1<>1")) == "FALSE"
+    assert text_of(wb.eval_formula("Sheet1", "=\"Apple\"=\"apple\"")) == "TRUE"
+    assert text_of(wb.eval_formula("Sheet1", "=B1<B2")) == "TRUE"
+    assert text_of(wb.eval_formula("Sheet1", "=A1=10")) == "TRUE"
+}
+
+test "concat operator and strings" {
+    let wb = demo()
+    assert text_of(wb.eval_formula("Sheet1", "=\"a\"&\"b\"&1")) == "ab1"
+    assert text_of(wb.eval_formula("Sheet1", "=B1&\"!\"")) == "apple!"
+    assert text_of(wb.eval_formula("Sheet1", "=\"say \"\"hi\"\"\"")) == "say \"hi\""
+}
+
+test "aggregate functions over ranges" {
+    let wb = demo()
+    assert num_of(wb.eval_formula("Sheet1", "=SUM(A1:A3)")) == 60.0
+    assert num_of(wb.eval_formula("Sheet1", "=SUM(A1:A3,C1:C3)")) == 67.5
+    assert num_of(wb.eval_formula("Sheet1", "=SUM(A3:A1)")) == 60.0
+    assert num_of(wb.eval_formula("Sheet1", "=AVERAGE(A1:A3)")) == 20.0
+    assert num_of(wb.eval_formula("Sheet1", "=MIN(A1:C3)")) == 1.5
+    assert num_of(wb.eval_formula("Sheet1", "=MAX(A1:C3)")) == 30.0
+    assert num_of(wb.eval_formula("Sheet1", "=COUNT(A1:C3)")) == 6.0
+    assert num_of(wb.eval_formula("Sheet1", "=COUNT(B1:B3)")) == 0.0
+    assert num_of(wb.eval_formula("Sheet1", "=sum(a1:a3)")) == 60.0
+}
+
+test "aggregate edge cases" {
+    let wb = demo()
+    assert text_of(wb.eval_formula("Sheet1", "=AVERAGE(B1:B3)")) == "#DIV/0!"
+    assert num_of(wb.eval_formula("Sheet1", "=MIN(B1:B3)")) == 0.0
+    assert num_of(wb.eval_formula("Sheet1", "=SUM(Z1:Z9)")) == 0.0
+    assert num_of(wb.eval_formula("Sheet1", "=SUM(1,2,A1)")) == 13.0
+}
+
+test "IF is lazy and branches" {
+    let wb = demo()
+    assert text_of(wb.eval_formula("Sheet1", "=IF(A1>5,\"big\",\"small\")")) == "big"
+    assert text_of(wb.eval_formula("Sheet1", "=IF(A1>50,\"big\",\"small\")")) == "small"
+    assert num_of(wb.eval_formula("Sheet1", "=IF(TRUE,1,1/0)")) == 1.0
+    assert num_of(wb.eval_formula("Sheet1", "=IF(FALSE,1/0,2)")) == 2.0
+    assert text_of(wb.eval_formula("Sheet1", "=IF(FALSE,1)")) == "FALSE"
+    assert num_of(wb.eval_formula("Sheet1", "=IF(A1,7,8)")) == 7.0
+}
+
+test "ROUND and ABS" {
+    let wb = demo()
+    assert num_of(wb.eval_formula("Sheet1", "=ROUND(2.5)")) == 3.0
+    assert num_of(wb.eval_formula("Sheet1", "=ROUND(-2.5)")) == 0.0 - 3.0
+    assert num_of(wb.eval_formula("Sheet1", "=ROUND(1.234,2)")) == 1.23
+    assert num_of(wb.eval_formula("Sheet1", "=ROUND(123.4,-1)")) == 120.0
+    assert num_of(wb.eval_formula("Sheet1", "=ABS(-7)")) == 7.0
+    assert num_of(wb.eval_formula("Sheet1", "=ABS(A1-A3)")) == 20.0
+}
+
+test "CONCAT function" {
+    let wb = demo()
+    assert text_of(wb.eval_formula("Sheet1", "=CONCAT(B1:B3)")) == "applebananacherry"
+    assert text_of(wb.eval_formula("Sheet1", "=CONCAT(B1,\"-\",A1)")) == "apple-10"
+}
+
+test "VLOOKUP exact" {
+    let wb = demo()
+    assert num_of(wb.eval_formula("Sheet1", "=VLOOKUP(\"banana\",B1:C3,2,FALSE)")) == 2.5
+    assert num_of(wb.eval_formula("Sheet1", "=VLOOKUP(20,A1:C3,3,FALSE)")) == 2.5
+    assert text_of(wb.eval_formula("Sheet1", "=VLOOKUP(\"pear\",B1:C3,2,FALSE)")) == "#N/A"
+    assert text_of(wb.eval_formula("Sheet1", "=VLOOKUP(\"apple\",B1:C3,9,FALSE)")) == "#REF!"
+}
+
+test "VLOOKUP approximate" {
+    let wb = demo()
+    assert num_of(wb.eval_formula("Sheet1", "=VLOOKUP(25,A1:C3,3,TRUE)")) == 2.5
+    assert num_of(wb.eval_formula("Sheet1", "=VLOOKUP(99,A1:C3,3)")) == 3.5
+    assert text_of(wb.eval_formula("Sheet1", "=VLOOKUP(5,A1:C3,3,TRUE)")) == "#N/A"
+}
+
+test "INDEX" {
+    let wb = demo()
+    assert text_of(wb.eval_formula("Sheet1", "=INDEX(B1:B3,2)")) == "banana"
+    assert num_of(wb.eval_formula("Sheet1", "=INDEX(A1:C3,3,3)")) == 3.5
+    assert num_of(wb.eval_formula("Sheet1", "=INDEX(A1:C1,3)")) == 1.5
+    assert text_of(wb.eval_formula("Sheet1", "=INDEX(A1:C3,9,1)")) == "#REF!"
+}
+
+test "MATCH" {
+    let wb = demo()
+    assert num_of(wb.eval_formula("Sheet1", "=MATCH(\"cherry\",B1:B3,0)")) == 3.0
+    assert num_of(wb.eval_formula("Sheet1", "=MATCH(25,A1:A3,1)")) == 2.0
+    assert num_of(wb.eval_formula("Sheet1", "=MATCH(1.5,A1:C1,0)")) == 3.0
+    assert text_of(wb.eval_formula("Sheet1", "=MATCH(\"pear\",B1:B3,0)")) == "#N/A"
+}
+
+test "INDEX MATCH combo" {
+    let wb = demo()
+    assert num_of(wb.eval_formula("Sheet1", "=INDEX(C1:C3,MATCH(\"banana\",B1:B3,0))")) == 2.5
+}
+
+test "multiple sheets" {
+    let wb = demo()
+    wb.add_sheet("Data")?
+    wb.set_cell("Data", "A1", "100")?
+    wb.set_cell("Sheet1", "D1", "=Data!A1+A1")?
+    assert num_of(wb.cell_value("Sheet1", "D1")) == 110.0
+    assert num_of(wb.eval_formula("Sheet1", "=SUM(Data!A1:A1)")) == 100.0
+    assert wb.sheet_names().len() == 2
+    let dup = try wb.add_sheet("data")
+    assert dup.is_err()
+}
+
+test "quoted sheet names" {
+    let wb = demo()
+    wb.set_cell("My Sheet", "A1", "7")?
+    assert num_of(wb.eval_formula("Sheet1", "='My Sheet'!A1*2")) == 14.0
+    assert num_of(wb.eval_formula("Sheet1", "=SUM('My Sheet'!A1:A1)")) == 7.0
+}
+
+test "missing sheet is REF error" {
+    let wb = demo()
+    assert text_of(wb.eval_formula("Sheet1", "=Nope!A1")) == "#REF!"
+    assert text_of(wb.cell_value("Nope", "A1")) == "#REF!"
+}
+
+test "errors propagate" {
+    let wb = demo()
+    assert text_of(wb.eval_formula("Sheet1", "=1/0")) == "#DIV/0!"
+    assert text_of(wb.eval_formula("Sheet1", "=1/0+1")) == "#DIV/0!"
+    assert text_of(wb.eval_formula("Sheet1", "=\"x\"+1")) == "#VALUE!"
+    assert text_of(wb.eval_formula("Sheet1", "=NOSUCHFN(1)")) == "#NAME?"
+    assert text_of(wb.eval_formula("Sheet1", "=1+")) == "#PARSE!"
+    assert text_of(wb.eval_formula("Sheet1", "=A1:B2")) == "#VALUE!"
+    wb.set_cell("Sheet1", "D1", "=1/0")?
+    wb.set_cell("Sheet1", "D2", "=D1+1")?
+    assert text_of(wb.cell_value("Sheet1", "D2")) == "#DIV/0!"
+}
+
+test "cycle detection" {
+    let wb = Workbook.new()
+    wb.set_cell("S", "A1", "=B1+1")?
+    wb.set_cell("S", "B1", "=A1+1")?
+    assert text_of(wb.cell_value("S", "A1")) == "#CYCLE!"
+    wb.set_cell("S", "C1", "=C1")?
+    assert text_of(wb.cell_value("S", "C1")) == "#CYCLE!"
+    wb.set_cell("S", "D1", "=SUM(D1:D2)")?
+    assert text_of(wb.cell_value("S", "D1")) == "#CYCLE!"
+}
+
+test "literal inference and coercion" {
+    let wb = Workbook.new()
+    wb.set_cell("S", "A1", "TRUE")?
+    wb.set_cell("S", "A2", "hello")?
+    wb.set_cell("S", "A3", "3.25")?
+    assert text_of(wb.cell_value("S", "A1")) == "TRUE"
+    assert text_of(wb.cell_value("S", "A2")) == "hello"
+    assert num_of(wb.cell_value("S", "A3")) == 3.25
+    assert num_of(wb.eval_formula("S", "=A1+1")) == 2.0
+    assert num_of(wb.eval_formula("S", "=\"5\"+1")) == 6.0
+    assert text_of(wb.eval_formula("S", "=TRUE")) == "TRUE"
+}
+
+test "clearing and dims and grid" {
+    let wb = demo()
+    let dims = wb.sheet_dims("Sheet1")
+    assert dims.0 == 3 && dims.1 == 3
+    wb.set_cell("Sheet1", "C3", "")?
+    assert wb.cell_value("Sheet1", "C3") is Value.Empty
+    let grid = wb.values_grid("Sheet1", 2, 2)
+    assert num_of(grid[0][0]) == 10.0
+    assert text_of(grid[1][1]) == "banana"
+}
+
+test "parse_formula API" {
+    let f = parse_formula("=SUM(A1:B2)+1")?
+    assert f.nodes.len() > 2
+    let bad = try parse_formula("=SUM(")
+    assert bad.is_err()
+    let plain = parse_formula("1+2")?
+    assert plain.nodes.len() == 3
+}
+
+test "csv parse basic" {
+    let rows = parse_csv("a,b,c\n1,2,3\n")?
+    assert rows.len() == 2
+    assert rows[0][1] == "b"
+    assert rows[1][2] == "3"
+    let crlf = parse_csv("a,b\r\n1,2\r\n")?
+    assert crlf.len() == 2 && crlf[1][0] == "1"
+    let empty = parse_csv("")?
+    assert empty.len() == 0
+    let one = parse_csv("solo")?
+    assert one.len() == 1 && one[0][0] == "solo"
+}
+
+test "csv parse quoted" {
+    let rows = parse_csv("\"a,b\",\"say \"\"hi\"\"\",\"line1\nline2\"\n")?
+    assert rows.len() == 1
+    assert rows[0][0] == "a,b"
+    assert rows[0][1] == "say \"hi\""
+    assert rows[0][2] == "line1\nline2"
+    let bad = try parse_csv("\"unterminated")
+    assert bad.is_err()
+}
+
+test "csv export quoting and round trip" {
+    let rows: Vec<Vec<str>> = [["a,b", "plain"], ["say \"hi\"", "x\ny"]]
+    let text = export_csv(rows)
+    assert text == "\"a,b\",plain\n\"say \"\"hi\"\"\",\"x\ny\"\n"
+    let back = parse_csv(text)?
+    assert back[0][0] == "a,b"
+    assert back[1][1] == "x\ny"
+}
+
+test "csv import into sheet with formulas" {
+    let wb = Workbook.new()
+    let dims = wb.import_csv("S", "item,qty,price\npen,2,10\nbook,3,20\ntotal,=SUM(B2:B3),=B2*C2+B3*C3\n")?
+    assert dims.0 == 3 && dims.1 == 4
+    assert text_of(wb.cell_value("S", "A2")) == "pen"
+    assert num_of(wb.cell_value("S", "B4")) == 5.0
+    assert num_of(wb.cell_value("S", "C4")) == 80.0
+}
+
+test "csv export sheet evaluated and raw" {
+    let wb = Workbook.new()
+    wb.import_csv("S", "a,b\n1,=A2*10\n")?
+    assert wb.export_csv("S", true) == "a,b\n1,10\n"
+    assert wb.export_csv("S", false) == "a,b\n1,=A2*10\n"
+    assert wb.export_csv("Missing", true) == ""
+}
+
+
+test "memoized chain and repeated range aggregate" {
+    let wb = Workbook.new()
+    wb.set_at("S", 0, 0, "1")
+    wb.set_at("S", 1, 0, "=A1")
+    for r in 1..200 {
+        wb.set_at("S", 0, r, "1")
+        wb.set_at("S", 1, r, "=B$r+A${r + 1}")
+        wb.set_at("S", 2, r, "=SUM(A1:A200)")
+    }
+    // One shared-context export: chain resolves exactly, every repeated
+    // SUM(A1:A200) agrees.
+    let out = wb.export_csv("S", true)
+    assert out.contains("1,200,200\n")
+    assert num_of(wb.cell_value("S", "B200")) == 200.0
+    assert num_of(wb.cell_value("S", "C200")) == 200.0
+}
+
+test "aggregate fast path semantics" {
+    let wb = Workbook.new()
+    wb.set_at("S", 0, 0, "10")
+    wb.set_at("S", 0, 1, "text")
+    wb.set_at("S", 0, 2, "TRUE")
+    wb.set_at("S", 0, 3, "30")
+    // Only Num values count (text/bool/empty ignored), as before.
+    assert num_of(wb.eval_formula("S", "=SUM(A1:A9)")) == 40.0
+    assert num_of(wb.eval_formula("S", "=COUNT(A1:A9)")) == 2.0
+    assert num_of(wb.eval_formula("S", "=AVERAGE(A1:A9)")) == 20.0
+    assert num_of(wb.eval_formula("S", "=MIN(A1:A9)")) == 10.0
+    assert num_of(wb.eval_formula("S", "=MAX(A1:A9)")) == 30.0
+    assert text_of(wb.eval_formula("S", "=AVERAGE(B1:B9)")) == "#DIV/0!"
+    assert num_of(wb.eval_formula("S", "=MIN(B1:B9)")) == 0.0
+    wb.set_at("S", 0, 4, "=1/0")
+    assert text_of(wb.eval_formula("S", "=SUM(A1:A9)")) == "#DIV/0!"
+}
+
+test "cycle errors and lazy-if cycle avoidance in export" {
+    let wb = Workbook.new()
+    wb.set_at("S", 0, 0, "=B1")
+    wb.set_at("S", 1, 0, "=A1")
+    wb.set_at("S", 0, 1, "=IF(TRUE,1,B2)")
+    wb.set_at("S", 1, 1, "=A2+1")
+    let out = wb.export_csv("S", true)
+    assert out == "#CYCLE!,#CYCLE!\n1,2\n"
+    // After fixing the cycle a fresh export is exact (no stale cache).
+    wb.set_at("S", 1, 0, "5")
+    assert wb.export_csv("S", true) == "5,5\n1,2\n"
+}
+
+test "dense import quoted edits and dims" {
+    let wb = Workbook.new()
+    wb.import_csv("S", "a,b,c\n\"x,y\",\"say \"\"hi\"\"\",=SUM(A2:B2)\n1,2,=A3+B3\n")?
+    // Quoted values come from the side table, formulas from slices.
+    assert wb.raw_at("S", 0, 1) == "x,y"
+    assert wb.raw_at("S", 1, 1) == "say \"hi\""
+    assert wb.export_csv("S", false) == "a,b,c\n\"x,y\",\"say \"\"hi\"\"\",=SUM(A2:B2)\n1,2,=A3+B3\n"
+    assert text_of(wb.cell_value("S", "C3")) == "3"
+    // Edit overrides dense, clear tombstones it, dims shrink exactly.
+    wb.set_at("S", 0, 2, "10")
+    assert text_of(wb.cell_value("S", "C3")) == "12"
+    wb.set_at("S", 2, 2, "")
+    wb.set_at("S", 0, 2, "")
+    wb.set_at("S", 1, 2, "")
+    let dims = wb.sheet_dims("S")
+    assert dims.0 == 3 && dims.1 == 2
+    // Import over a non-empty sheet keeps outside cells (map path).
+    wb.import_csv("S", "p,q\n")?
+    assert wb.raw_at("S", 0, 0) == "p"
+    assert wb.raw_at("S", 2, 0) == "c"
+}
+
+test "dense import cross-row aggregate and chain" {
+    let wb = Workbook.new()
+    wb.import_csv("S", "1,=A1\n1,=B1+A2\n1,=B2+A3\n=SUM(A1:A3),=SUM(B1:B3)\n")?
+    assert wb.export_csv("S", true) == "1,1\n1,2\n1,3\n3,6\n"
+}
+
+test "stream plan eligibility" {
+    // Row-local: same-row refs, same-row range, cleanup, string
+    // literal containing a ref, Sheet1 prefix, exponent number.
+    let ok = csv_stream_plan_text("a,b,t\n1,2,=A2*B2+SUM(A2:B2)\n3,4,=TITLECASE(\"x A99\")&Sheet1!A3&1E5\n")
+    assert ok is Option.Some(d) && d.0 == 3 && d.1 == 3
+    // Cross-row, whole-column aggregate, other sheet, bare name.
+    assert csv_stream_plan_text("1,=A1\n1,=B1+A2\n") is Option.None
+    assert csv_stream_plan_text("1,=SUM(A1:A9)\n") is Option.None
+    assert csv_stream_plan_text("1,=Data!A1\n") is Option.None
+    assert csv_stream_plan_text("1,='My Sheet'!A1\n") is Option.None
+    assert csv_stream_plan_text("1,=FOO\n") is Option.None
+    // Trailing empty rows/cols do not count toward dimensions.
+    let dims = csv_stream_plan_text("a,b,,\n1,2,,\n,,\n")
+    assert dims is Option.Some(d) && d.0 == 2 && d.1 == 2
+    // Unterminated quote: ineligible, dense fallback handles partial.
+    assert csv_stream_plan_text("a\n\"open\n") is Option.None
+}
+
+test "stream eval matches dense eval" {
+    let text = "name,qty,price,total\n\"a,b\",2,10,=B2*C2\npen,3,5,=SUM(B3:C3)\n,,\n"
+    let plan = csv_stream_plan_text(text)
+    assert plan is Option.Some(d) && d.0 == 4 && d.1 == 3
+    let dims = plan ?? (0, 0)
+    let streamed = csv_stream_eval_text(text, dims.0, dims.1)
+    let wb = Workbook.new()
+    wb.import_csv("Sheet1", text)?
+    assert streamed == wb.export_csv("Sheet1", true)
+    assert streamed == "name,qty,price,total\n\"a,b\",2,10,20\npen,3,5,8\n"
+}
+
+test "stream chunk boundaries" {
+    // Feed plan+eval one byte at a time: quoted newline, CRLF and a
+    // "" escape all straddle chunk boundaries.
+    let text = "a,b\r\n\"x\ny\",\"q\"\"z\"\r\n1,=A3+1\n"
+    let plan = CsvStreamPlan.new()
+    let buf = std.bytes.Bytes.new()
+    for i in 0..text.len() {
+        buf.push_byte(text.byte(i))
+        plan.feed(buf.view_of(), i + 1 == text.len())
+        let used = plan.take_consumed()
+        if used > 0 { buf.consume(used) }
+    }
+    assert plan.eligible && plan.cols == 2 && plan.rows == 3
+    let st = CsvStreamEval.new(plan.cols, plan.rows)
+    let out: str = ""
+    for i in 0..text.len() {
+        buf.push_byte(text.byte(i))
+        out.push(st.feed(buf.view_of(), i + 1 == text.len()))
+        let used = st.take_consumed()
+        if used > 0 { buf.consume(used) }
+    }
+    assert out == "a,b\n\"x\ny\",\"q\"\"z\"\n1,2\n"
+}
+
+test "deep formula nesting rejected cleanly" {
+    let wb = Workbook.new()
+    let f = "="
+    for _ in 0..200 { f.push("(") }
+    f.push("1")
+    for _ in 0..200 { f.push(")") }
+    assert text_of(wb.eval_formula("S", f)) == "#PARSE!"
+}
+
+test "v030 security dos caps and new formulas" {
+    // 1. Coordinate bounds enforced
+    let bad = parse_addr("ZZZZ1") ?? (999999, 999999)
+    assert bad.0 == 999999
+    let bad2 = parse_addr("A2000000") ?? (999999, 999999)
+    assert bad2.0 == 999999
+    let ok = parse_addr("XFD1048576")?
+    assert ok.0 == 16383 && ok.1 == 1048575
+
+    // 2. Non-finite Pow returns #NUM!, never NaN/Inf
+    let wb = Workbook.new()
+    wb.set_at("S", 0, 0, "10")
+    wb.set_at("S", 0, 1, "20")
+    assert text_of(wb.eval_formula("S", "=10^400")) == "#NUM!"
+    assert text_of(wb.eval_formula("S", "=SQRT(-1)")) == "#NUM!"
+
+    // 3. New everyday Excel formulas
+    assert num_of(wb.eval_formula("S", "=IFERROR(1/0, 99)")) == 99.0
+    assert num_of(wb.eval_formula("S", "=SQRT(16)")) == 4.0
+    assert num_of(wb.eval_formula("S", "=POWER(2, 10)")) == 1024.0
+    assert num_of(wb.eval_formula("S", "=MOD(17, 5)")) == 2.0
+    assert num_of(wb.eval_formula("S", "=LEN(\"hello\")")) == 5.0
+    assert text_of(wb.eval_formula("S", "=LEFT(\"BloodSheet\", 5)")) == "Blood"
+    assert text_of(wb.eval_formula("S", "=RIGHT(\"BloodSheet\", 5)")) == "Sheet"
+    assert text_of(wb.eval_formula("S", "=MID(\"BloodSheet\", 6, 5)")) == "Sheet"
+    assert text_of(wb.eval_formula("S", "=TRIM(\"  a   b  \")")) == "a b"
+    assert text_of(wb.eval_formula("S", "=SUBSTITUTE(\"a-b-c\", \"-\", \"/\")")) == "a/b/c"
+    assert text_of(wb.eval_formula("S", "=AND(TRUE, TRUE)")) == "TRUE"
+    assert text_of(wb.eval_formula("S", "=OR(FALSE, TRUE)")) == "TRUE"
+    assert text_of(wb.eval_formula("S", "=NOT(FALSE)")) == "TRUE"
+    assert text_of(wb.eval_formula("S", "=ISBLANK(Z99)")) == "TRUE"
+
+    // 4. Huge range aggregate clamped to used sheet bounds (instant, no hang)
+    assert num_of(wb.eval_formula("S", "=SUM(A1:A1000000)")) == 30.0
+
+    // 5. REGEXREPLACE $$ outputs single $
+    assert text_of(wb.eval_formula("S", "=REGEXREPLACE(\"100\", \"^\", \"$$\")")) == "$100"
+
+    // 6. Strict Content-Type essence rejects CORS bypass
+    assert is_json_content_type("application/json; charset=utf-8")
+    assert !is_json_content_type("text/plain; application/json")
+    assert !valid_loopback_host("")
+    assert valid_loopback_host("127.0.0.1:5679")
+
+    // 7. Workbook JSON persists styles, name, and typed values
+    wb.set_name("Q4 Budget")
+    wb.set_style_cell("S", "A1", "{\"bold\":true,\"color\":\"#112233\"}")?
+    let j = workbook_json(wb)
+    let enc = json_encode(j)
+    assert enc.contains("\"Q4 Budget\"")
+    assert enc.contains("\"bold\":true")
+    let (doc, perr) = parse_json_checked(enc)
+    assert perr.is_empty()
+    let wb2 = workbook_from_json(doc)
+    assert wb2.get_name() == "Q4 Budget"
+    assert wb2.style_at_idx(0, 0, 0).contains("\"bold\":true")
+}
+
+test "streaming eval long function names and row fast path" {
+    let text = "name,phone,qty,price,clean_name,clean_phone,total\n  alice smith ,98765-43210,3,12.5,=TITLECASE(A2),=NORMALIZEPHONE(B2),=C2*D2\n"
+    let dims = csv_stream_plan_text(text) ?? (0, 0)
+    assert dims.0 == 7 && dims.1 == 2
+    let out = csv_stream_eval_text(text, dims.0, dims.1)
+    assert out.contains("Alice Smith")
+    assert out.contains("+919876543210")
+    assert out.contains("37.5")
+}
+
+test "utf8 json string roundtrip with escapes and curly quotes" {
+    let s = "Severo-Kuril’sk ₹2,499\nline2 \"quoted\""
+    let enc = json_encode(Json.Str { v: s.clone() })
+    let (dec, err) = parse_json_checked(enc)
+    assert err.is_empty()
+    assert json_str(dec, "") == s
+}

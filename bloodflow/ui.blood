@@ -1,0 +1,3134 @@
+namespace bloodflow
+
+pub fn ui_html() -> str {
+    r##"<!DOCTYPE html><html lang="en" data-theme="dark"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>BloodFlow — Workflow Studio</title><style>
+/* ============== Design System: Zinc & Crimson Studio ============== */
+:root, [data-theme="dark"] {
+color-scheme: dark;
+--bg: #09090b;
+--canvas-dot: #232329;
+--surface: #111114;
+--surface-2: #18181c;
+--surface-3: #222228;
+--surface-inset: #0c0c0f;
+--border: #232329;
+--border-strong: #32323c;
+--border-hover: #454552;
+--text: #fafafa;
+--text-2: #a1a1aa;
+--text-3: #71717a;
+--accent: #e11d48;
+--accent-hover: #f43f5e;
+--accent-soft: rgba(225, 29, 72, 0.14);
+--accent-ring: rgba(244, 63, 94, 0.28);
+--ok: #34d399;
+--ok-soft: rgba(52, 211, 153, 0.12);
+--warn: #fbbf24;
+--warn-soft: rgba(251, 191, 36, 0.12);
+--err: #fb7185;
+--err-soft: rgba(251, 113, 133, 0.14);
+--info: #38bdf8;
+--info-soft: rgba(56, 189, 248, 0.12);
+--violet: #c084fc;
+--violet-soft: rgba(192, 132, 252, 0.12);
+--edge: #3f3f46;
+--edge-hover: #71717a;
+--edge-pill-bg: #18181c;
+--shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.45);
+--shadow-md: 0 8px 24px rgba(0, 0, 0, 0.5);
+--shadow-lg: 0 16px 40px rgba(0, 0, 0, 0.65);
+--radius-sm: 6px;
+--radius-md: 9px;
+--radius-lg: 12px;
+--mono: ui-monospace, "SF Mono", "JetBrains Mono", Menlo, Consolas, monospace;
+--sans: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, Roboto, sans-serif;
+}
+[data-theme="light"] {
+color-scheme: light;
+--bg: #f8f8fa;
+--canvas-dot: #dcdce2;
+--surface: #ffffff;
+--surface-2: #f4f4f6;
+--surface-3: #eaeaef;
+--surface-inset: #f9f9fb;
+--border: #e4e4e7;
+--border-strong: #d4d4d8;
+--border-hover: #a1a1aa;
+--text: #09090b;
+--text-2: #52525b;
+--text-3: #71717a;
+--accent: #e11d48;
+--accent-hover: #be123c;
+--accent-soft: rgba(225, 29, 72, 0.09);
+--accent-ring: rgba(225, 29, 72, 0.22);
+--ok: #059669;
+--ok-soft: rgba(5, 150, 105, 0.1);
+--warn: #d97706;
+--warn-soft: rgba(217, 119, 6, 0.1);
+--err: #e11d48;
+--err-soft: rgba(225, 29, 72, 0.1);
+--info: #0284c7;
+--info-soft: rgba(2, 132, 199, 0.1);
+--violet: #7c3aed;
+--violet-soft: rgba(124, 58, 237, 0.1);
+--edge: #b4b4be;
+--edge-hover: #71717a;
+--edge-pill-bg: #ffffff;
+--shadow-sm: 0 1px 2px rgba(9, 9, 11, 0.06);
+--shadow-md: 0 6px 20px rgba(9, 9, 11, 0.08);
+--shadow-lg: 0 14px 36px rgba(9, 9, 11, 0.12);
+}
+*, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+html, body { block-size: 100%; }
+body {
+font-family: var(--sans);
+background: var(--bg);
+color: var(--text);
+font-size: 13px;
+line-height: 1.45;
+overflow: hidden;
+-webkit-font-smoothing: antialiased;
+}
+button { font-family: inherit; color: inherit; cursor: pointer; background: none; border: none; }
+input, select, textarea { font-family: inherit; color: var(--text); }
+button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-visible {
+outline: 2px solid var(--accent);
+outline-offset: 1px;
+}
+svg { display: block; flex-shrink: 0; }
+/* Scrollbars */
+::-webkit-scrollbar { width: 8px; height: 8px; }
+::-webkit-scrollbar-thumb { background: var(--border-strong); border-radius: 99px; border: 2px solid transparent; background-clip: content-box; }
+::-webkit-scrollbar-track { background: transparent; }
+/* ============== App Shell ============== */
+#app { display: flex; flex-direction: column; block-size: 100dvh; inline-size: 100%; }
+header {
+block-size: 48px;
+flex: 0 0 48px;
+display: flex;
+align-items: center;
+gap: 8px;
+padding-inline: 12px;
+background: var(--surface);
+border-bottom: 1px solid var(--border);
+z-index: 30;
+}
+#main {
+flex: 1 1 auto;
+display: flex;
+min-block-size: 0;
+position: relative;
+}
+/* Collapsible Left Palette */
+#palette {
+inline-size: 240px;
+flex: 0 0 240px;
+background: var(--surface);
+border-right: 1px solid var(--border);
+display: flex;
+flex-direction: column;
+min-block-size: 0;
+transition: flex-basis 0.18s ease, inline-size 0.18s ease, opacity 0.15s ease;
+overflow: hidden;
+}
+#palette.collapsed {
+inline-size: 0;
+flex-basis: 0;
+border-right-width: 0;
+opacity: 0;
+pointer-events: none;
+}
+#canvasWrap {
+flex: 1 1 auto;
+position: relative;
+min-inline-size: 0;
+overflow: hidden;
+background: var(--bg);
+}
+/* Collapsible + Resizable Right Inspector */
+#sideResizer {
+inline-size: 4px;
+flex: 0 0 4px;
+cursor: col-resize;
+background: transparent;
+transition: background 0.15s;
+z-index: 15;
+margin-inline-start: -2px;
+}
+#sideResizer:hover, #sideResizer.dragging { background: var(--accent); }
+#sideResizer.hidden { display: none; }
+#side {
+inline-size: var(--side-w, 336px);
+flex: 0 0 var(--side-w, 336px);
+background: var(--surface);
+border-left: 1px solid var(--border);
+display: flex;
+flex-direction: column;
+min-block-size: 0;
+transition: flex-basis 0.18s ease, inline-size 0.18s ease, opacity 0.15s ease;
+overflow: hidden;
+}
+#side.resizing { transition: none; }
+#side.collapsed {
+inline-size: 0;
+flex-basis: 0;
+border-left-width: 0;
+opacity: 0;
+pointer-events: none;
+}
+/* Collapsible Bottom Log Drawer */
+#logPanel {
+flex: 0 0 216px;
+background: var(--surface);
+border-top: 1px solid var(--border);
+display: flex;
+flex-direction: column;
+min-block-size: 0;
+transition: flex-basis 0.18s ease;
+}
+#logPanel.collapsed { flex-basis: 36px; }
+#logPanel.collapsed #logBody { display: none; }
+/* ============== Header Controls ============== */
+.brand {
+display: flex;
+align-items: center;
+gap: 8px;
+user-select: none;
+padding-inline-end: 6px;
+}
+.brand-mark {
+inline-size: 24px;
+block-size: 24px;
+border-radius: 7px;
+background: var(--accent);
+color: #fff;
+display: grid;
+place-items: center;
+box-shadow: 0 2px 8px var(--accent-ring);
+}
+.brand-name { font-size: 13.5px; font-weight: 700; letter-spacing: -0.02em; }
+.brand-name span { color: var(--accent); }
+.divider { inline-size: 1px; block-size: 18px; background: var(--border); margin-inline: 2px; }
+#wfName {
+background: transparent;
+border: 1px solid transparent;
+border-radius: var(--radius-sm);
+padding: 5px 8px;
+font-size: 13px;
+font-weight: 600;
+inline-size: 210px;
+min-inline-size: 110px;
+outline: none;
+transition: border-color 0.12s, background 0.12s;
+}
+#wfName:hover { border-color: var(--border); background: var(--surface-2); }
+#wfName:focus { border-color: var(--accent); background: var(--surface-inset); }
+.status-chip {
+display: inline-flex;
+align-items: center;
+gap: 6px;
+font-size: 11.5px;
+color: var(--text-3);
+padding: 3px 8px;
+border-radius: 99px;
+background: var(--surface-2);
+border: 1px solid var(--border);
+white-space: nowrap;
+}
+.status-chip i { inline-size: 6px; block-size: 6px; border-radius: 50%; background: var(--ok); display: inline-block; }
+.status-chip.dirty i { background: var(--warn); }
+.spacer { flex: 1; }
+.btn {
+display: inline-flex;
+align-items: center;
+justify-content: center;
+gap: 6px;
+block-size: 30px;
+padding: 0 10px;
+border-radius: var(--radius-sm);
+border: 1px solid var(--border);
+background: var(--surface-2);
+color: var(--text);
+font-size: 12.5px;
+font-weight: 500;
+white-space: nowrap;
+transition: background 0.12s, border-color 0.12s, color 0.12s, transform 0.06s;
+}
+.btn:hover { background: var(--surface-3); border-color: var(--border-hover); }
+.btn:active { transform: translateY(0.5px); }
+.btn.ghost { background: transparent; border-color: transparent; color: var(--text-2); }
+.btn.ghost:hover { background: var(--surface-2); color: var(--text); border-color: transparent; }
+.btn.ghost.active { background: var(--surface-3); color: var(--text); border-color: var(--border); }
+.btn.icon-only { inline-size: 30px; padding: 0; }
+.btn.primary {
+background: var(--accent);
+border-color: var(--accent);
+color: #fff;
+font-weight: 600;
+padding: 0 14px;
+box-shadow: 0 1px 2px rgba(0, 0, 0, 0.25);
+}
+.btn.primary:hover { background: var(--accent-hover); border-color: var(--accent-hover); }
+.btn.primary:disabled { opacity: 0.6; cursor: wait; }
+.btn.danger { color: var(--err); }
+.btn.danger:hover { border-color: var(--err); background: var(--err-soft); color: var(--err); }
+.btn.sm { block-size: 26px; padding: 0 8px; font-size: 11.5px; }
+select.btn {
+appearance: none;
+padding-inline-end: 24px;
+background-image: linear-gradient(45deg, transparent 50%, var(--text-3) 50%), linear-gradient(135deg, var(--text-3) 50%, transparent 50%);
+background-position: calc(100% - 13px) 52%, calc(100% - 9px) 52%;
+background-size: 4px 4px;
+background-repeat: no-repeat;
+max-inline-size: 175px;
+}
+select.btn option { background: var(--surface); color: var(--text); }
+/* ============== Left Palette ============== */
+.panel-bar {
+block-size: 40px;
+flex: 0 0 40px;
+display: flex;
+align-items: center;
+justify-content: space-between;
+padding: 0 10px 0 12px;
+border-bottom: 1px solid var(--border);
+}
+.panel-bar h2 {
+font-size: 11.5px;
+font-weight: 650;
+letter-spacing: 0.04em;
+text-transform: uppercase;
+color: var(--text-2);
+}
+.search-wrap {
+position: relative;
+padding: 10px 10px 6px;
+}
+.search-wrap svg {
+position: absolute;
+inset-inline-start: 19px;
+inset-block-start: 19px;
+color: var(--text-3);
+pointer-events: none;
+}
+#paletteSearch {
+inline-size: 100%;
+block-size: 32px;
+background: var(--surface-inset);
+border: 1px solid var(--border);
+border-radius: var(--radius-sm);
+padding: 0 10px 0 30px;
+font-size: 12.5px;
+outline: none;
+}
+#paletteSearch::placeholder { color: var(--text-3); }
+#paletteSearch:focus { border-color: var(--accent); }
+#paletteList {
+overflow-y: auto;
+scrollbar-gutter: stable;
+overscroll-behavior: contain;
+padding: 4px 8px 16px;
+flex: 1;
+}
+.palette-cat {
+font-size: 10.5px;
+font-weight: 650;
+letter-spacing: 0.07em;
+text-transform: uppercase;
+color: var(--text-3);
+padding: 10px 6px 5px;
+}
+.palette-item {
+display: flex;
+align-items: center;
+gap: 9px;
+inline-size: 100%;
+text-align: left;
+padding: 6px 8px;
+border-radius: var(--radius-sm);
+border: 1px solid transparent;
+color: var(--text);
+transition: background 0.1s, border-color 0.1s;
+margin-block-end: 2px;
+}
+.palette-item:hover { background: var(--surface-2); border-color: var(--border); }
+.palette-item:active { cursor: grabbing; }
+.node-chip {
+inline-size: 26px;
+block-size: 26px;
+flex: 0 0 26px;
+border-radius: 7px;
+display: grid;
+place-items: center;
+background: var(--cat-bg, var(--surface-3));
+color: var(--cat-fg, var(--text));
+border: 1px solid var(--cat-bd, var(--border));
+}
+.pi-label { flex: 1; min-inline-size: 0; font-size: 12.5px; font-weight: 500; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.pi-add { color: var(--text-3); opacity: 0; transition: opacity 0.12s, color 0.12s; }
+.palette-item:hover .pi-add { opacity: 1; color: var(--accent); }
+/* Category semantic tones (clean, low-noise) */
+.cat-Triggers { --cat-fg: var(--err); --cat-bg: var(--err-soft); --cat-bd: rgba(244, 63, 94, 0.25); }
+.cat-Actions  { --cat-fg: var(--info); --cat-bg: var(--info-soft); --cat-bd: rgba(56, 189, 248, 0.25); }
+.cat-Logic    { --cat-fg: var(--warn); --cat-bg: var(--warn-soft); --cat-bd: rgba(251, 191, 36, 0.25); }
+.cat-Data     { --cat-fg: var(--ok); --cat-bg: var(--ok-soft); --cat-bd: rgba(52, 211, 153, 0.25); }
+.cat-AI       { --cat-fg: var(--violet); --cat-bg: var(--violet-soft); --cat-bd: rgba(192, 132, 252, 0.25); }
+/* Permission badges (shown inside Inspector, never cluttering canvas nodes) */
+.perm {
+display: inline-flex;
+align-items: center;
+gap: 4px;
+font-size: 10.5px;
+font-weight: 600;
+letter-spacing: 0.03em;
+text-transform: uppercase;
+padding: 2px 7px;
+border-radius: 99px;
+border: 1px solid var(--border);
+color: var(--text-2);
+background: var(--surface-2);
+}
+.perm.net  { color: var(--info); border-color: rgba(56, 189, 248, 0.3); background: var(--info-soft); }
+.perm.fs   { color: var(--warn); border-color: rgba(251, 191, 36, 0.3); background: var(--warn-soft); }
+.perm.exec { color: var(--err); border-color: rgba(244, 63, 94, 0.32); background: var(--err-soft); }
+.perm.ai   { color: var(--violet); border-color: rgba(192, 132, 252, 0.3); background: var(--violet-soft); }
+.perm.time { color: var(--ok); border-color: rgba(52, 211, 153, 0.3); background: var(--ok-soft); }
+.perm.none { color: var(--text-3); background: transparent; }
+/* ============== Canvas & Floating Controls ============== */
+#canvas {
+position: absolute;
+inset: 0;
+cursor: grab;
+touch-action: none;
+background-image: radial-gradient(circle, var(--canvas-dot) 1.15px, transparent 1.15px);
+background-size: 22px 22px;
+}
+#canvas.panning { cursor: grabbing; }
+#canvas.connecting { cursor: crosshair; }
+#world { position: absolute; left: 0; top: 0; width: 4800px; height: 3200px; transform-origin: 0 0; }
+#edges { position: absolute; left: 0; top: 0; width: 4800px; height: 3200px; overflow: visible; }
+#edges .edge { fill: none; stroke: var(--edge); stroke-width: 1.85; transition: stroke 0.14s, stroke-width 0.14s; }
+#edges .edge-hit { fill: none; stroke: transparent; stroke-width: 16; cursor: pointer; pointer-events: stroke; }
+#edges g:hover .edge { stroke: var(--edge-hover); stroke-width: 2.2; }
+#edges g.selected .edge { stroke: var(--accent); stroke-width: 2.5; }
+#edges .edge-temp { fill: none; stroke: var(--accent); stroke-width: 2; stroke-dasharray: 5 5; pointer-events: none; }
+.edge-pill-rect { fill: var(--edge-pill-bg); stroke: var(--border-strong); stroke-width: 1; }
+.edge-pill-text { font-family: var(--mono); font-size: 10.5px; font-weight: 600; }
+/* Floating open-palette chip when palette is collapsed */
+#fabNodes {
+position: absolute;
+top: 12px;
+left: 12px;
+z-index: 12;
+box-shadow: var(--shadow-md);
+background: var(--surface);
+display: none;
+}
+#fabNodes.show { display: inline-flex; }
+.canvas-tools {
+position: absolute;
+left: 12px;
+bottom: 12px;
+z-index: 10;
+display: flex;
+align-items: center;
+gap: 2px;
+padding: 4px;
+border-radius: var(--radius-md);
+background: var(--surface);
+border: 1px solid var(--border);
+box-shadow: var(--shadow-md);
+}
+.canvas-tools .btn { border: none; background: transparent; block-size: 26px; padding: 0 8px; font-size: 12px; color: var(--text-2); }
+.canvas-tools .btn:hover { background: var(--surface-2); color: var(--text); }
+.canvas-tools .sep { inline-size: 1px; block-size: 14px; background: var(--border); margin-inline: 2px; }
+.canvas-shortcuts {
+position: absolute;
+right: 12px;
+bottom: 12px;
+z-index: 10;
+display: flex;
+align-items: center;
+gap: 10px;
+padding: 5px 10px;
+border-radius: var(--radius-md);
+background: var(--surface);
+border: 1px solid var(--border);
+color: var(--text-3);
+font-size: 11px;
+box-shadow: var(--shadow-sm);
+}
+.canvas-shortcuts kbd {
+font-family: var(--mono);
+font-size: 10px;
+padding: 1px 4px;
+border-radius: 4px;
+background: var(--surface-2);
+border: 1px solid var(--border-strong);
+color: var(--text-2);
+}
+#connectBanner {
+position: absolute;
+top: 12px;
+left: 50%;
+transform: translateX(-50%) translateY(-6px);
+z-index: 14;
+background: var(--surface);
+border: 1px solid var(--accent);
+color: var(--text);
+border-radius: 99px;
+padding: 6px 14px;
+font-size: 12px;
+font-weight: 550;
+opacity: 0;
+pointer-events: none;
+transition: opacity 0.16s, transform 0.16s;
+box-shadow: var(--shadow-md);
+}
+#connectBanner.show { opacity: 1; transform: translateX(-50%); }
+#emptyState {
+position: absolute;
+inset: 0;
+display: none;
+place-items: center;
+z-index: 5;
+pointer-events: none;
+}
+#emptyState.show { display: grid; }
+#emptyState .box { text-align: center; max-inline-size: 280px; }
+#emptyState h3 { font-size: 15px; font-weight: 600; margin-block-end: 4px; }
+#emptyState p { font-size: 12.5px; color: var(--text-3); }
+/* ============== Minimal, Crisp Canvas Nodes ============== */
+.node {
+position: absolute;
+inline-size: 224px;
+block-size: 58px;
+background: var(--surface);
+border: 1px solid var(--border-strong);
+border-radius: var(--radius-lg);
+box-shadow: var(--shadow-sm);
+display: flex;
+align-items: center;
+gap: 10px;
+padding: 0 11px;
+user-select: none;
+cursor: grab;
+transition: border-color 0.12s, box-shadow 0.12s, transform 0.12s;
+}
+.node:active { cursor: grabbing; }
+.node:hover { border-color: var(--border-hover); box-shadow: var(--shadow-md); }
+.node.selected {
+border-color: var(--accent);
+box-shadow: 0 0 0 3px var(--accent-ring), var(--shadow-md);
+}
+.node .node-chip { inline-size: 32px; block-size: 32px; flex-basis: 32px; border-radius: 8px; }
+.node-main { flex: 1; min-inline-size: 0; display: flex; flex-direction: column; gap: 1px; }
+.node-name {
+font-size: 13px;
+font-weight: 600;
+color: var(--text);
+white-space: nowrap;
+overflow: hidden;
+text-overflow: ellipsis;
+}
+.node-sub {
+font-size: 11px;
+color: var(--text-3);
+font-family: var(--mono);
+white-space: nowrap;
+overflow: hidden;
+text-overflow: ellipsis;
+}
+.node-sub.is-type { font-family: var(--sans); }
+.node-right { display: flex; align-items: center; gap: 6px; flex-shrink: 0; }
+.node-perm-dot {
+color: var(--text-3);
+display: grid;
+place-items: center;
+opacity: 0.7;
+}
+.node-status {
+inline-size: 18px;
+block-size: 18px;
+border-radius: 50%;
+display: grid;
+place-items: center;
+font-size: 10px;
+font-weight: 700;
+color: var(--text-3);
+}
+.node-status::after { content: ""; inline-size: 7px; block-size: 7px; border-radius: 50%; background: var(--border-strong); }
+.node.st-running {
+border: 2px solid var(--warn);
+box-shadow: 0 0 0 4px rgba(251, 191, 36, 0.25), 0 0 24px rgba(251, 191, 36, 0.22);
+transform: translateY(-1px);
+z-index: 6;
+animation: runPulse 1.1s ease-in-out infinite;
+}
+.node.st-running::before {
+content: "RUNNING";
+position: absolute;
+top: -11px;
+right: 10px;
+font-family: var(--mono);
+font-size: 9px;
+font-weight: 700;
+letter-spacing: 0.08em;
+padding: 1px 6px;
+border-radius: 99px;
+background: var(--warn);
+color: #09090b;
+box-shadow: 0 2px 8px rgba(251, 191, 36, 0.45);
+}
+.node.st-running .node-status { background: var(--warn-soft); color: var(--warn); }
+.node.st-running .node-status::after { content: "◌"; background: none; inline-size: auto; block-size: auto; animation: spin 0.9s linear infinite; }
+.node.st-success { border-color: var(--ok); }
+.node.st-success .node-status { background: var(--ok-soft); color: var(--ok); }
+.node.st-success .node-status::after { content: "✓"; background: none; inline-size: auto; block-size: auto; }
+.node.st-error { border: 2px solid var(--err); box-shadow: 0 0 0 4px var(--err-soft); z-index: 6; }
+.node.st-error .node-status { background: var(--err-soft); color: var(--err); }
+.node.st-error .node-status::after { content: "!"; background: none; inline-size: auto; block-size: auto; }
+.node.st-skipped { opacity: 0.45; }
+#edges g.edge-running .edge {
+stroke: var(--warn);
+stroke-width: 2.6;
+stroke-dasharray: 7 5;
+animation: edgeFlow 0.55s linear infinite;
+}
+#edges g.edge-ok .edge { stroke: var(--ok); stroke-width: 2.1; }
+#edges g.edge-err .edge { stroke: var(--err); stroke-width: 2.3; }
+@keyframes spin { from { transform: rotate(0deg); } to { transform: rotate(360deg); } }
+@keyframes runPulse {
+0%, 100% { box-shadow: 0 0 0 3px rgba(251, 191, 36, 0.25), 0 0 18px rgba(251, 191, 36, 0.18); }
+50% { box-shadow: 0 0 0 6px rgba(251, 191, 36, 0.35), 0 0 28px rgba(251, 191, 36, 0.35); }
+}
+@keyframes edgeFlow { from { stroke-dashoffset: 24; } to { stroke-dashoffset: 0; } }
+/* Clean Port Handles */
+.port {
+position: absolute;
+top: 50%;
+transform: translateY(-50%);
+inline-size: 12px;
+block-size: 12px;
+border-radius: 50%;
+background: var(--surface);
+border: 2px solid var(--border-hover);
+cursor: crosshair;
+z-index: 4;
+transition: transform 0.12s, border-color 0.12s, background 0.12s, box-shadow 0.12s;
+}
+.port.in { left: -6px; }
+.port.out { right: -6px; }
+.port:hover { border-color: var(--accent); background: var(--accent); transform: translateY(-50%) scale(1.25); }
+.port.armed { background: var(--accent); border-color: #fff; box-shadow: 0 0 0 4px var(--accent-ring); transform: translateY(-50%) scale(1.25); }
+#canvas.connecting .port { border-color: var(--accent); }
+/* ============== Right Inspector ============== */
+.side-tabs {
+display: flex;
+gap: 2px;
+background: var(--surface-2);
+padding: 2px;
+border-radius: var(--radius-sm);
+border: 1px solid var(--border);
+}
+.side-tab {
+padding: 4px 10px;
+border-radius: 4px;
+font-size: 11.5px;
+font-weight: 550;
+color: var(--text-2);
+transition: background 0.12s, color 0.12s;
+}
+.side-tab:hover { color: var(--text); }
+.side-tab.active { background: var(--surface); color: var(--text); box-shadow: var(--shadow-sm); }
+#sideScroll {
+overflow-y: auto;
+scrollbar-gutter: stable;
+overscroll-behavior: contain;
+flex: 1;
+padding: 14px;
+}
+.section-card {
+background: var(--surface-2);
+border: 1px solid var(--border);
+border-radius: var(--radius-md);
+padding: 12px;
+margin-block-end: 12px;
+}
+.section-head {
+display: flex;
+align-items: center;
+justify-content: space-between;
+gap: 8px;
+margin-block-end: 10px;
+}
+.section-head h3 {
+font-size: 11px;
+font-weight: 650;
+letter-spacing: 0.06em;
+text-transform: uppercase;
+color: var(--text-2);
+}
+.section-head .meta { font-family: var(--mono); font-size: 11px; color: var(--text-3); }
+.stats-grid {
+display: grid;
+grid-template-columns: repeat(3, 1fr);
+gap: 8px;
+}
+.stat-box {
+background: var(--surface);
+border: 1px solid var(--border);
+border-radius: var(--radius-sm);
+padding: 8px 6px;
+text-align: center;
+}
+.stat-box b { display: block; font-size: 16px; font-weight: 700; }
+.stat-box span { font-size: 10.5px; color: var(--text-3); }
+.perm-row {
+display: flex;
+align-items: center;
+gap: 8px;
+padding: 6px 0;
+border-bottom: 1px solid var(--border);
+font-size: 12px;
+}
+.perm-row:last-child { border-bottom: none; padding-bottom: 0; }
+.perm-row .who { flex: 1; min-inline-size: 0; color: var(--text-2); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.perm-row .count { font-family: var(--mono); font-size: 11px; color: var(--text-3); }
+.perm-safe { font-size: 12px; color: var(--ok); display: flex; align-items: center; gap: 6px; }
+/* Inspector Form Fields */
+.insp-header {
+display: flex;
+align-items: center;
+gap: 10px;
+padding-block-end: 12px;
+margin-block-end: 12px;
+border-bottom: 1px solid var(--border);
+}
+.insp-title { flex: 1; min-inline-size: 0; }
+.insp-title b { display: block; font-size: 13.5px; font-weight: 650; }
+.insp-title span { font-family: var(--mono); font-size: 11px; color: var(--text-3); }
+.field { margin-block-end: 12px; }
+.field-label-row { display: flex; align-items: center; justify-content: space-between; margin-block-end: 5px; }
+.field label { display: block; font-size: 11.5px; font-weight: 550; color: var(--text-2); margin-block-end: 5px; }
+.field-label-row label { margin-block-end: 0; }
+.inp, .sel, .tx {
+inline-size: 100%;
+background: var(--surface-inset);
+border: 1px solid var(--border);
+border-radius: var(--radius-sm);
+padding: 7px 9px;
+font-size: 12.5px;
+color: var(--text);
+outline: none;
+transition: border-color 0.12s;
+}
+.inp:hover, .sel:hover, .tx:hover { border-color: var(--border-strong); }
+.inp:focus, .sel:focus, .tx:focus { border-color: var(--accent); }
+.tx { font-family: var(--mono); font-size: 12px; line-height: 1.55; resize: vertical; tab-size: 2; }
+.tx.invalid { border-color: var(--err); box-shadow: 0 0 0 2px var(--err-soft); }
+.toggle-row {
+display: flex;
+align-items: center;
+justify-content: space-between;
+padding: 7px 9px;
+background: var(--surface-inset);
+border: 1px solid var(--border);
+border-radius: var(--radius-sm);
+font-size: 12.5px;
+}
+.toggle-row input[type="checkbox"] { accent-color: var(--accent); inline-size: 15px; block-size: 15px; cursor: pointer; }
+.mode-switch {
+display: inline-flex;
+background: var(--surface-2);
+border: 1px solid var(--border);
+border-radius: 5px;
+padding: 1px;
+}
+.mode-switch button {
+padding: 2px 8px;
+font-size: 11px;
+font-weight: 550;
+color: var(--text-3);
+border-radius: 4px;
+}
+.mode-switch button.active { background: var(--surface); color: var(--text); box-shadow: var(--shadow-sm); }
+.json-msg { font-size: 11.5px; margin-block-start: 5px; min-block-size: 16px; }
+.json-msg.ok { color: var(--ok); }
+.json-msg.err { color: var(--err); font-family: var(--mono); font-size: 11px; }
+.btn-row { display: flex; gap: 6px; flex-wrap: wrap; }
+.btn-row .btn { flex: 1; }
+.perm-list { display: flex; gap: 5px; flex-wrap: wrap; }
+.empty-insp {
+text-align: center;
+padding: 36px 16px;
+color: var(--text-3);
+}
+.empty-insp b { display: block; color: var(--text-2); font-size: 13px; margin-block: 8px 4px; }
+.empty-insp p { font-size: 12px; line-height: 1.5; }
+/* ============== Bottom Log Drawer ============== */
+#logHead {
+block-size: 36px;
+flex: 0 0 36px;
+display: flex;
+align-items: center;
+gap: 10px;
+padding-inline: 12px;
+background: var(--surface);
+cursor: pointer;
+user-select: none;
+}
+#logPanel:not(.collapsed) #logHead { border-bottom: 1px solid var(--border); }
+#logHead h2 { font-size: 11.5px; font-weight: 650; letter-spacing: 0.04em; text-transform: uppercase; color: var(--text-2); }
+.pill {
+font-size: 10.5px;
+font-weight: 650;
+letter-spacing: 0.04em;
+text-transform: uppercase;
+padding: 2px 8px;
+border-radius: 99px;
+border: 1px solid var(--border);
+color: var(--text-3);
+background: var(--surface-2);
+}
+.pill.running { color: var(--warn); border-color: rgba(251, 191, 36, 0.35); background: var(--warn-soft); }
+.pill.success { color: var(--ok); border-color: rgba(52, 211, 153, 0.35); background: var(--ok-soft); }
+.pill.error   { color: var(--err); border-color: rgba(244, 63, 94, 0.35); background: var(--err-soft); }
+#logBody {
+flex: 1;
+display: grid;
+grid-template-columns: 1.25fr 1fr;
+min-block-size: 0;
+background: var(--surface-inset);
+}
+#logList {
+overflow-y: auto;
+scrollbar-gutter: stable;
+overscroll-behavior: contain;
+padding: 6px 8px;
+border-right: 1px solid var(--border);
+font-family: var(--mono);
+font-size: 11.5px;
+}
+.log-entry {
+display: flex;
+gap: 8px;
+align-items: baseline;
+padding: 4px 8px;
+border-radius: 5px;
+cursor: pointer;
+}
+.log-entry:hover { background: var(--surface-2); }
+.log-entry .t { color: var(--text-3); flex: 0 0 58px; }
+.log-entry .tag { flex: 0 0 64px; font-weight: 700; font-size: 10px; letter-spacing: 0.05em; text-transform: uppercase; }
+.log-entry .tag.success { color: var(--ok); }
+.log-entry .tag.error   { color: var(--err); }
+.log-entry .tag.running { color: var(--warn); }
+.log-entry .tag.skipped { color: var(--text-3); }
+.log-entry .tag.info    { color: var(--info); }
+.log-entry .msg { flex: 1; min-inline-size: 0; white-space: pre-wrap; word-break: break-word; color: var(--text-2); }
+.log-entry .msg b { color: var(--text); font-weight: 600; }
+.log-empty { color: var(--text-3); padding: 20px; font-family: var(--sans); font-size: 12.5px; text-align: center; }
+#outputWrap { display: flex; flex-direction: column; min-block-size: 0; }
+.out-head {
+display: flex;
+align-items: center;
+justify-content: space-between;
+padding: 6px 10px;
+border-bottom: 1px solid var(--border);
+font-size: 10.5px;
+font-weight: 650;
+letter-spacing: 0.06em;
+text-transform: uppercase;
+color: var(--text-3);
+}
+#outputPre {
+flex: 1;
+overflow: auto;
+scrollbar-gutter: stable;
+overscroll-behavior: contain;
+padding: 8px 12px;
+font-family: var(--mono);
+font-size: 11.5px;
+line-height: 1.55;
+color: var(--ok);
+white-space: pre-wrap;
+word-break: break-word;
+}
+#outputPre.empty { color: var(--text-3); }
+/* Toast */
+#toast {
+position: fixed;
+bottom: 52px;
+left: 50%;
+transform: translateX(-50%) translateY(8px);
+background: var(--surface);
+border: 1px solid var(--border-strong);
+color: var(--text);
+border-radius: var(--radius-md);
+padding: 8px 14px;
+font-size: 12.5px;
+font-weight: 500;
+box-shadow: var(--shadow-lg);
+opacity: 0;
+pointer-events: none;
+transition: opacity 0.18s, transform 0.18s;
+z-index: 60;
+max-inline-size: 80vw;
+}
+#toast.show { opacity: 1; transform: translateX(-50%); }
+#toast.err { border-color: var(--err); color: var(--err); }
+/* Forced Colors accessibility fallback */
+@media (forced-colors: active) {
+.node, .btn, .section-card { border: 1px solid ButtonText; }
+.node.selected { outline: 2px solid Highlight; }
+}
+@media (max-width: 1040px) {
+.canvas-shortcuts, .status-chip { display: none; }
+#wfName { inline-size: 145px; }
+}
+/* ---------- Top view navigation & editor-only visibility ---------- */
+.nav-pills {
+display: inline-flex;
+align-items: center;
+gap: 2px;
+padding: 3px;
+border-radius: 8px;
+background: var(--surface-inset);
+border: 1px solid var(--border);
+}
+.nav-pill {
+display: inline-flex;
+align-items: center;
+gap: 5px;
+block-size: 24px;
+padding: 0 10px;
+border: 0;
+border-radius: 6px;
+background: transparent;
+color: var(--text-2);
+font-size: 12px;
+font-weight: 550;
+cursor: pointer;
+transition: background 0.12s, color 0.12s;
+}
+.nav-pill:hover { color: var(--text); }
+.nav-pill.active {
+background: var(--surface-2);
+color: var(--text);
+box-shadow: 0 1px 2px rgba(0,0,0,0.18);
+}
+#app[data-view="home"] .editor-only,
+#app[data-view="settings"] .editor-only,
+#app[data-view="home"] #main,
+#app[data-view="home"] #logPanel,
+#app[data-view="settings"] #main,
+#app[data-view="settings"] #logPanel { display: none !important; }
+#app[data-view="editor"] #homeView,
+#app[data-view="editor"] #settingsView,
+#app[data-view="home"] #settingsView,
+#app[data-view="settings"] #homeView { display: none !important; }
+.wf-folder-sel {
+block-size: 26px;
+max-inline-size: 136px;
+padding: 0 8px;
+border-radius: 6px;
+border: 1px solid var(--border);
+background: var(--surface-inset);
+color: var(--text-2);
+font-size: 11.5px;
+font-weight: 500;
+cursor: pointer;
+}
+.wf-folder-sel:hover { border-color: var(--border-strong); color: var(--text); }
+/* ---------- Home / Flows Workspace View ---------- */
+#homeView {
+flex: 1;
+min-block-size: 0;
+display: flex;
+background: var(--bg);
+overflow: hidden;
+}
+.home-side {
+inline-size: 242px;
+flex-shrink: 0;
+background: var(--surface);
+border-right: 1px solid var(--border);
+display: flex;
+flex-direction: column;
+min-block-size: 0;
+}
+.home-side-scroll {
+flex: 1;
+overflow-y: auto;
+padding: 12px 10px 16px;
+}
+.home-sec-head {
+display: flex;
+align-items: center;
+justify-content: space-between;
+padding: 8px 8px 6px;
+font-size: 10.5px;
+font-weight: 650;
+letter-spacing: 0.06em;
+text-transform: uppercase;
+color: var(--text-3);
+}
+.folder-item {
+display: flex;
+align-items: center;
+gap: 8px;
+padding: 7px 9px;
+border-radius: 7px;
+color: var(--text-2);
+font-size: 12.5px;
+font-weight: 500;
+cursor: pointer;
+transition: background 0.12s, color 0.12s;
+user-select: none;
+}
+.folder-item:hover { background: var(--surface-2); color: var(--text); }
+.folder-item.active {
+background: var(--accent-soft);
+color: var(--text);
+font-weight: 600;
+}
+.folder-item.active svg { color: var(--accent); }
+.folder-item .fname { flex: 1; min-inline-size: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.folder-item .fcount {
+font-size: 11px;
+font-family: var(--mono);
+color: var(--text-3);
+padding: 1px 6px;
+border-radius: 99px;
+background: var(--surface-inset);
+}
+.folder-item .factions { display: none; gap: 2px; }
+.folder-item:hover .factions { display: inline-flex; }
+.folder-item:hover .fcount.has-actions { display: none; }
+.fmini-btn {
+display: inline-flex;
+align-items: center;
+justify-content: center;
+inline-size: 20px;
+block-size: 20px;
+border: 0;
+border-radius: 4px;
+background: transparent;
+color: var(--text-3);
+cursor: pointer;
+}
+.fmini-btn:hover { background: var(--surface-3); color: var(--text); }
+.fmini-btn.del:hover { color: var(--err); }
+.new-folder-row {
+display: flex;
+gap: 6px;
+padding: 6px 4px 2px;
+}
+.new-folder-row input {
+flex: 1;
+min-inline-size: 0;
+block-size: 28px;
+padding: 0 8px;
+border-radius: 6px;
+border: 1px solid var(--border);
+background: var(--surface-inset);
+color: var(--text);
+font-size: 12px;
+}
+.new-folder-row input:focus { outline: none; border-color: var(--accent); }
+.tpl-mini {
+display: flex;
+align-items: center;
+gap: 8px;
+padding: 6px 9px;
+border-radius: 7px;
+font-size: 12px;
+color: var(--text-2);
+cursor: pointer;
+transition: background 0.12s, color 0.12s;
+}
+.tpl-mini:hover { background: var(--surface-2); color: var(--text); }
+.home-main {
+flex: 1;
+min-inline-size: 0;
+display: flex;
+flex-direction: column;
+overflow: hidden;
+}
+.home-toolbar {
+display: flex;
+align-items: center;
+gap: 10px;
+padding: 16px 24px 12px;
+border-bottom: 1px solid var(--border);
+background: var(--surface);
+flex-wrap: wrap;
+}
+.home-title-wrap { display: flex; flex-direction: column; gap: 2px; min-inline-size: 160px; }
+.home-title { font-size: 17px; font-weight: 650; letter-spacing: -0.02em; color: var(--text); }
+.home-sub { font-size: 12px; color: var(--text-3); }
+.home-search {
+position: relative;
+flex: 1;
+max-inline-size: 320px;
+min-inline-size: 160px;
+}
+.home-search svg {
+position: absolute;
+left: 10px;
+top: 50%;
+transform: translateY(-50%);
+color: var(--text-3);
+pointer-events: none;
+}
+.home-search input {
+inline-size: 100%;
+block-size: 32px;
+padding: 0 10px 0 30px;
+border-radius: 7px;
+border: 1px solid var(--border);
+background: var(--surface-inset);
+color: var(--text);
+font-size: 12.5px;
+}
+.home-search input:focus { outline: none; border-color: var(--accent); }
+.home-body {
+flex: 1;
+overflow-y: auto;
+padding: 18px 24px 32px;
+}
+.home-kpis {
+display: flex;
+gap: 10px;
+margin-block-end: 18px;
+flex-wrap: wrap;
+}
+.kpi-chip {
+display: inline-flex;
+align-items: center;
+gap: 8px;
+padding: 8px 13px;
+border-radius: 9px;
+background: var(--surface);
+border: 1px solid var(--border);
+font-size: 12px;
+color: var(--text-2);
+}
+.kpi-chip b {
+font-size: 14px;
+font-weight: 700;
+color: var(--text);
+font-family: var(--mono);
+}
+.kpi-dot { inline-size: 7px; block-size: 7px; border-radius: 99px; background: var(--accent); }
+.kpi-dot.ok { background: var(--ok); }
+.kpi-dot.info { background: var(--info); }
+.flow-grid {
+display: grid;
+grid-template-columns: repeat(auto-fill, minmax(280px, 1fr));
+gap: 12px;
+}
+.flow-grid.list-mode {
+display: flex;
+flex-direction: column;
+gap: 0;
+background: var(--surface);
+border: 1px solid var(--border);
+border-radius: 10px;
+overflow: hidden;
+}
+.flow-card {
+background: var(--surface);
+border: 1px solid var(--border);
+border-radius: 10px;
+padding: 14px 16px;
+display: flex;
+flex-direction: column;
+gap: 10px;
+transition: border-color 0.12s, background 0.12s, box-shadow 0.12s;
+cursor: pointer;
+}
+.flow-card:hover {
+border-color: var(--border-strong);
+box-shadow: var(--shadow-sm);
+}
+.flow-card-head {
+display: flex;
+align-items: center;
+gap: 10px;
+}
+.flow-ico {
+inline-size: 30px;
+block-size: 30px;
+border-radius: 8px;
+background: var(--surface-inset);
+border: 1px solid var(--border);
+color: var(--text-2);
+display: inline-flex;
+align-items: center;
+justify-content: center;
+flex-shrink: 0;
+}
+.flow-card:hover .flow-ico { color: var(--accent); border-color: var(--border-strong); }
+.flow-card-title {
+font-size: 13.5px;
+font-weight: 600;
+color: var(--text);
+letter-spacing: -0.01em;
+overflow: hidden;
+text-overflow: ellipsis;
+white-space: nowrap;
+}
+.flow-card-desc {
+font-size: 12px;
+color: var(--text-3);
+line-height: 1.45;
+overflow: hidden;
+text-overflow: ellipsis;
+white-space: nowrap;
+}
+.flow-card-foot {
+display: flex;
+align-items: center;
+gap: 8px;
+padding-block-start: 10px;
+border-top: 1px solid var(--border);
+font-size: 11.5px;
+color: var(--text-3);
+}
+/* Clean Linear-style List rows */
+.flow-row {
+display: flex;
+align-items: center;
+gap: 12px;
+padding: 11px 16px;
+border-bottom: 1px solid var(--border);
+cursor: pointer;
+transition: background 0.1s;
+}
+.flow-row:last-child { border-bottom: 0; }
+.flow-row:hover { background: var(--surface-2); }
+.flow-row-main { flex: 1; min-inline-size: 0; display: flex; flex-direction: column; gap: 2px; }
+.flow-row-meta {
+display: flex;
+align-items: center;
+gap: 12px;
+flex-shrink: 0;
+font-size: 12px;
+color: var(--text-3);
+}
+.flow-folder-tag {
+display: inline-flex;
+align-items: center;
+gap: 4px;
+padding: 2px 8px;
+border-radius: 99px;
+background: var(--surface-inset);
+border: 1px solid var(--border);
+font-size: 11px;
+color: var(--text-2);
+max-inline-size: 130px;
+overflow: hidden;
+text-overflow: ellipsis;
+white-space: nowrap;
+}
+.status-pill {
+display: inline-flex;
+align-items: center;
+gap: 5px;
+font-size: 11.5px;
+color: var(--text-3);
+white-space: nowrap;
+}
+.status-pill i {
+inline-size: 6px;
+block-size: 6px;
+border-radius: 99px;
+background: var(--text-3);
+}
+.status-pill.success { color: var(--ok); }
+.status-pill.success i { background: var(--ok); }
+.status-pill.error { color: var(--err); }
+.status-pill.error i { background: var(--err); }
+.flow-row-actions {
+display: flex;
+align-items: center;
+gap: 4px;
+flex-shrink: 0;
+}
+.more-btn {
+inline-size: 26px;
+block-size: 26px;
+border-radius: 6px;
+border: 1px solid transparent;
+background: transparent;
+color: var(--text-3);
+display: inline-flex;
+align-items: center;
+justify-content: center;
+cursor: pointer;
+}
+.more-btn:hover, .more-btn.open {
+background: var(--surface-3);
+color: var(--text);
+border-color: var(--border);
+}
+/* Floating overflow action menu */
+#flowMenu {
+position: fixed;
+z-index: 80;
+min-inline-size: 204px;
+padding: 5px;
+border-radius: 9px;
+background: var(--surface);
+border: 1px solid var(--border-strong);
+box-shadow: var(--shadow-lg);
+display: none;
+flex-direction: column;
+gap: 1px;
+}
+#flowMenu.show { display: flex; }
+.fmenu-item {
+display: flex;
+align-items: center;
+gap: 8px;
+inline-size: 100%;
+padding: 7px 9px;
+border: 0;
+border-radius: 6px;
+background: transparent;
+color: var(--text-2);
+font-size: 12.5px;
+font-weight: 500;
+text-align: left;
+cursor: pointer;
+}
+.fmenu-item:hover { background: var(--surface-2); color: var(--text); }
+.fmenu-item.danger { color: var(--err); }
+.fmenu-item.danger:hover { background: var(--err-soft); }
+.fmenu-sep { block-size: 1px; background: var(--border); margin: 4px 2px; }
+.fmenu-label {
+padding: 5px 9px 3px;
+font-size: 10px;
+font-weight: 650;
+letter-spacing: 0.06em;
+text-transform: uppercase;
+color: var(--text-3);
+}
+.fmenu-check { margin-inline-start: auto; color: var(--accent); font-size: 11px; }
+.home-empty {
+text-align: center;
+padding: 56px 24px;
+border: 1px dashed var(--border-strong);
+border-radius: 12px;
+background: var(--surface);
+color: var(--text-2);
+}
+.home-empty h3 { font-size: 15px; font-weight: 650; color: var(--text); margin-block-end: 6px; }
+.home-empty p { font-size: 12.5px; color: var(--text-3); margin-block-end: 16px; }
+/* ---------- Settings View ---------- */
+#settingsView {
+flex: 1;
+min-block-size: 0;
+overflow-y: auto;
+background: var(--bg);
+padding: 24px;
+}
+.settings-shell {
+max-inline-size: 940px;
+margin: 0 auto;
+display: flex;
+flex-direction: column;
+gap: 18px;
+}
+.settings-head {
+display: flex;
+align-items: center;
+justify-content: space-between;
+gap: 12px;
+flex-wrap: wrap;
+}
+.settings-head h1 { font-size: 19px; font-weight: 700; letter-spacing: -0.02em; }
+.settings-head p { font-size: 12.5px; color: var(--text-3); margin-block-start: 2px; }
+.settings-tabs {
+display: inline-flex;
+gap: 4px;
+padding: 4px;
+border-radius: 9px;
+background: var(--surface);
+border: 1px solid var(--border);
+align-self: flex-start;
+}
+.stab {
+padding: 6px 13px;
+border: 0;
+border-radius: 6px;
+background: transparent;
+color: var(--text-2);
+font-size: 12.5px;
+font-weight: 550;
+cursor: pointer;
+}
+.stab.active { background: var(--surface-2); color: var(--text); }
+.set-card {
+background: var(--surface);
+border: 1px solid var(--border);
+border-radius: 11px;
+padding: 18px 20px;
+display: flex;
+flex-direction: column;
+gap: 14px;
+}
+.set-card-title { font-size: 14px; font-weight: 650; color: var(--text); }
+.set-card-sub { font-size: 12px; color: var(--text-3); margin-block-start: 2px; }
+.env-table {
+inline-size: 100%;
+border-collapse: collapse;
+font-size: 12.5px;
+}
+.env-table th {
+text-align: left;
+font-size: 10.5px;
+font-weight: 650;
+letter-spacing: 0.06em;
+text-transform: uppercase;
+color: var(--text-3);
+padding: 8px 10px;
+border-bottom: 1px solid var(--border);
+}
+.env-table td {
+padding: 9px 10px;
+border-bottom: 1px solid var(--border);
+vertical-align: middle;
+}
+.env-table tr:last-child td { border-bottom: 0; }
+.env-key { font-family: var(--mono); font-weight: 600; color: var(--text); }
+.env-val { font-family: var(--mono); color: var(--text-2); font-size: 12px; }
+.env-usage {
+font-family: var(--mono);
+font-size: 11px;
+padding: 2px 7px;
+border-radius: 5px;
+background: var(--surface-inset);
+border: 1px solid var(--border);
+color: var(--text-2);
+cursor: pointer;
+}
+.env-usage:hover { border-color: var(--accent); color: var(--text); }
+.env-add-grid {
+display: grid;
+grid-template-columns: 1.1fr 1.5fr auto auto;
+gap: 8px;
+align-items: center;
+}
+@media (max-width: 720px) {
+.env-add-grid { grid-template-columns: 1fr; }
+.home-side { display: none; }
+}
+.set-row {
+display: flex;
+align-items: center;
+justify-content: space-between;
+gap: 16px;
+padding: 12px 0;
+border-bottom: 1px solid var(--border);
+}
+.set-row:last-child { border-bottom: 0; padding-block-end: 0; }
+.set-row-info b { display: block; font-size: 13px; color: var(--text); }
+.set-row-info span { display: block; font-size: 12px; color: var(--text-3); margin-block-start: 2px; }
+.sys-grid {
+display: grid;
+grid-template-columns: repeat(auto-fill, minmax(210px, 1fr));
+gap: 10px;
+}
+.sys-stat {
+padding: 12px 14px;
+border-radius: 9px;
+background: var(--surface-inset);
+border: 1px solid var(--border);
+}
+.sys-stat .sk { font-size: 11px; color: var(--text-3); text-transform: uppercase; letter-spacing: 0.05em; }
+.sys-stat .sv { font-size: 13.5px; font-weight: 650; font-family: var(--mono); margin-block-start: 4px; color: var(--text); }
+.sys-stat .sv.ok { color: var(--ok); }
+.sys-stat .sv.warn { color: var(--warn); }
+.code-snippet {
+padding: 12px 14px;
+border-radius: 8px;
+background: var(--surface-inset);
+border: 1px solid var(--border);
+font-family: var(--mono);
+font-size: 11.5px;
+line-height: 1.55;
+color: var(--text-2);
+overflow-x: auto;
+white-space: pre;
+}
+</style></head><body><div id="app" data-view="home"><header><button class="btn ghost icon-only active editor-only" id="togglePaletteBtn" title="Toggle Nodes panel ([)" aria-label="Toggle Nodes panel"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="2"/><line x1="9" y1="3" x2="9" y2="21"/></svg></button><div class="brand" id="brandHomeBtn" style="cursor:pointer" title="BloodFlow Home"><div class="brand-mark" aria-hidden="true"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2.69l5.66 5.66a8 8 0 1 1-11.31 0z"/></svg></div><span class="brand-name">Blood<span>Flow</span></span></div><nav class="nav-pills" aria-label="Workspace navigation"><button class="nav-pill active" data-view="home"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m3 9 9-7 9 7v11a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/><polyline points="9 22 9 12 15 12 15 22"/></svg>
+Home
+</button><button class="nav-pill" data-view="editor"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/><path d="M10 6.5h4M17.5 10v4"/></svg>
+Editor
+</button><button class="nav-pill" data-view="settings"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
+Settings
+</button></nav><div class="divider editor-only"></div><input id="wfName" class="editor-only" value="Untitled workflow" title="Workflow name" spellcheck="false" aria-label="Workflow name"><select id="wfFolderSel" class="wf-folder-sel editor-only" title="Assign workflow folder" aria-label="Workflow folder"><option value="">Unfiled</option></select><span class="status-chip editor-only" id="saveChip"><i></i><span id="saveState">Loaded</span></span><div class="spacer"></div><button class="btn editor-only" id="saveWfBtn" title="Save workflow (Cmd/Ctrl+S)"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2z"/><polyline points="17 21 17 13 7 13 7 21"/><polyline points="7 3 7 8 15 8"/></svg>
+Save
+</button><button class="btn ghost icon-only editor-only" id="importBtn" title="Import JSON"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/></svg></button><button class="btn ghost icon-only editor-only" id="exportBtn" title="Export JSON"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg></button><button class="btn ghost icon-only" id="tokenBtn" title="Set API Bearer token"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 2l-2 2m-7.61 7.61a5.5 5.5 0 1 1-7.778 7.778 5.5 5.5 0 0 1 7.777-7.777zm0 0L15.5 7.5m0 0l3 3L22 7l-3-3m-3.5 3.5L19 4"/></svg></button><button class="btn ghost icon-only" id="themeBtn" title="Toggle light / dark theme" aria-label="Toggle theme"></button><div class="divider editor-only"></div><button class="btn primary editor-only" id="runBtn" title="Run workflow (Cmd/Ctrl+Enter)"><svg width="12" height="12" viewBox="0 0 24 24" fill="currentColor"><polygon points="6 3 20 12 6 21 6 3"/></svg>
+Run
+</button><button class="btn ghost icon-only active editor-only" id="toggleSideBtn" title="Toggle Inspector panel (])" aria-label="Toggle Inspector panel"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="2"/><line x1="15" y1="3" x2="15" y2="21"/></svg></button><input type="file" id="importFile" accept=".json,application/json" hidden></header><!-- ==================== HOME / FOLDERS WORKSPACE ==================== --><section id="homeView" aria-label="Workflows Home"><aside class="home-side" aria-label="Folders"><div class="home-side-scroll"><div class="home-sec-head"><span>Workspace</span></div><div id="folderNav"></div><div class="home-sec-head" style="margin-block-start:12px"><span>Folders</span></div><div id="customFoldersNav"></div><div class="new-folder-row"><input id="newFolderInput" placeholder="New folder…" maxlength="48" spellcheck="false" aria-label="New folder name"><button class="btn sm" id="addFolderBtn" title="Create folder">+</button></div><div class="home-sec-head" style="margin-block-start:16px"><span>Templates</span></div><div id="homeTemplatesNav"></div></div></aside><div class="home-main"><div class="home-toolbar"><div class="home-title-wrap"><div class="home-title" id="homeFolderTitle">All Flows</div><div class="home-sub" id="homeFolderSub">Organize, inspect, and run your workflows</div></div><div class="home-search"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg><input id="homeSearchInput" placeholder="Search flows, nodes, folders…" spellcheck="false" aria-label="Search flows"></div><select id="homeSortSel" class="btn" aria-label="Sort flows"><option value="name">Sort: Name</option><option value="nodes">Sort: Nodes</option></select><div class="mode-switch" id="homeLayoutSwitch"><button type="button" class="active" data-layout="list" title="List view">List</button><button type="button" data-layout="grid" title="Grid view">Grid</button></div><button class="btn" id="homeImportBtn">Import</button><button class="btn primary" id="homeNewFlowBtn"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
+New Flow
+</button></div><div class="home-body"><div class="home-kpis" id="homeKpis"></div><div id="flowGrid" class="flow-grid"></div></div></div></section><!-- ==================== SETTINGS VIEW ==================== --><section id="settingsView" aria-label="Settings"><div class="settings-shell"><div class="settings-head"><div><h1>Settings</h1><p>Manage environment variables, secrets, LAN/edge networking, and Blood Trio runtime health.</p></div><button class="btn primary" id="saveSettingsBtn">Save Settings</button></div><div class="settings-tabs" role="tablist"><button class="stab active" data-stab="env" role="tab" aria-selected="true">Environment Variables</button><button class="stab" data-stab="runtime" role="tab" aria-selected="false">Runtime &amp; Edge</button><button class="stab" data-stab="system" role="tab" aria-selected="false">System &amp; Blood Trio</button></div><div id="stabEnv" class="set-card"><div><div class="set-card-title">Environment Variables &amp; Secrets</div><div class="set-card-sub">Stored in <code>data/settings.json</code> (0600). Reference in any node via <code>${env.KEY}</code> or as a <code>credential</code> name.</div></div><div class="env-add-grid"><input class="inp" id="envKeyIn" placeholder="KEY_NAME (e.g. TV_API, OPENAI_API_KEY)" spellcheck="false"><input class="inp" id="envValIn" placeholder="Value" spellcheck="false"><label class="toggle-row" style="gap:6px;white-space:nowrap;font-size:12px;color:var(--text-2);cursor:pointer"><input type="checkbox" id="envSecIn"> Secret
+</label><button class="btn" id="envAddBtn">+ Add</button></div><table class="env-table" aria-label="Environment variables"><thead><tr><th>Key</th><th>Value</th><th>Type</th><th>Use in Flow</th><th style="text-align:right">Actions</th></tr></thead><tbody id="envTableBody"></tbody></table></div><div id="stabRuntime" class="set-card" style="display:none"><div><div class="set-card-title">Edge &amp; Network Runtime</div><div class="set-card-sub">Tune BloodFlow for Raspberry Pi, local LAN smart-home devices, or desktop studio use.</div></div><div class="set-row"><div class="set-row-info"><b>Allow Private / LAN Network Requests</b><span>Enable HTTP requests to <code>127.0.0.1</code> and local LAN devices (e.g. Smart TVs, Home Assistant, Ollama) without restarting BloodFlow.</span></div><input type="checkbox" id="setAllowPriv" style="inline-size:18px;block-size:18px;accent-color:var(--accent);cursor:pointer"></div><div class="set-row"><div class="set-row-info"><b>Device / Host Label</b><span>Friendly label shown on this BloodFlow node (e.g. Raspberry Pi 4 · Living Room).</span></div><input class="inp" id="setHostLabel" style="inline-size:260px" spellcheck="false"></div><div class="set-row"><div class="set-row-info"><b>Webhook Base URL</b><span>Base URL used when generating webhook / AI agent trigger examples.</span></div><input class="inp" id="setWebhookBase" style="inline-size:260px" spellcheck="false"></div><div class="set-row"><div class="set-row-info"><b>Default HTTP Timeout (ms)</b><span>Per-request curl timeout (1,000 – 300,000 ms).</span></div><input class="inp" id="setTimeoutMs" type="number" min="1000" max="300000" step="1000" style="inline-size:140px"></div></div><div id="stabSystem" class="set-card" style="display:none"><div><div class="set-card-title">System &amp; Blood Trio Health</div><div class="set-card-sub">Native binaries and security invariants on this host.</div></div><div class="sys-grid" id="sysHealthGrid"></div><div><div class="set-card-title" style="font-size:12.5px;margin-block-end:6px">Trigger Any Saved Workflow from Agents / Cron / CLI</div><pre class="code-snippet" id="agentCurlSnippet"></pre></div></div></div></section><div id="main"><aside id="palette" aria-label="Node palette"><div class="panel-bar"><h2>Nodes</h2><button class="btn ghost icon-only sm" id="collapsePaletteBtn" title="Collapse Nodes ([)"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="15 18 9 12 15 6"/></svg></button></div><div class="search-wrap"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg><input id="paletteSearch" placeholder="Filter nodes…" spellcheck="false" aria-label="Filter nodes"></div><div id="paletteList"></div></aside><section id="canvasWrap" aria-label="Workflow canvas"><div id="canvas"><div id="world"><svg id="edges"></svg><div id="nodes"></div></div></div><button class="btn" id="fabNodes" title="Open Nodes palette ([)"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
+Nodes
+</button><div id="connectBanner">Click a target port to connect · Esc to cancel</div><div id="emptyState"><div class="box"><h3>Empty canvas</h3><p>Add a node from the left palette, or choose a template from the top bar.</p></div></div><div class="canvas-tools"><button class="btn" id="zoomOut" title="Zoom out">−</button><button class="btn" id="zoomLabel" title="Reset 100%">100%</button><button class="btn" id="zoomIn" title="Zoom in">+</button><div class="sep"></div><button class="btn" id="fitBtn" title="Fit to view">Fit</button><button class="btn" id="tidyBtn" title="Auto-arrange nodes">Tidy</button></div><div class="canvas-shortcuts"><span><kbd>[</kbd> <kbd>]</kbd> Panels</span><span><kbd>⌘↵</kbd> Run</span><span><kbd>Del</kbd> Remove</span></div></section><div id="sideResizer" title="Drag to resize Inspector"></div><aside id="side" aria-label="Inspector"><div class="panel-bar"><div class="side-tabs" role="tablist"><button class="side-tab active" data-tab="inspector" role="tab" aria-selected="true">Inspector</button><button class="side-tab" data-tab="workflow" role="tab" aria-selected="false">Workflow</button></div><button class="btn ghost icon-only sm" id="collapseSideBtn" title="Collapse Inspector (])"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="9 18 15 12 9 6"/></svg></button></div><div id="sideScroll"><div id="tabInspector"><div id="configPanel"></div></div><div id="tabWorkflow" style="display:none"><div class="section-card"><div class="section-head"><h3>Overview</h3></div><div class="stats-grid"><div class="stat-box"><b id="statNodes">0</b><span>Nodes</span></div><div class="stat-box"><b id="statEdges">0</b><span>Edges</span></div><div class="stat-box"><b id="statPerms">0</b><span>Perms</span></div></div><div class="btn-row" style="margin-block-start:10px"><button class="btn sm" id="sampleBtn">Load sample</button><button class="btn sm danger" id="clearBtn">Clear canvas</button></div></div><div class="section-card" id="savedCard"><div class="section-head"><h3>Saved workflows</h3><button class="btn ghost sm" id="refreshSavedBtn" style="block-size:22px;padding:0 6px;font-size:11px">Refresh</button></div><div id="savedList"><div style="color:var(--text-3);font-size:12px">No saved workflows yet. Click <b>Save</b> to store one on the server.</div></div></div><div class="section-card" id="permCard"><div class="section-head"><h3>Permissions</h3><span class="meta" id="permVerdict"></span></div><div id="permSummary"></div></div></div></div></aside></div><section id="logPanel" class="collapsed" aria-label="Execution console"><div id="logHead"><svg id="logChevron" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="color:var(--text-3);transition:transform .15s;transform:rotate(-90deg)"><polyline points="6 9 12 15 18 9"/></svg><h2>Console</h2><span class="pill" id="runStatus">Idle</span><span id="runMeta" style="color:var(--text-3);font-size:11.5px"></span><div class="spacer"></div><div class="mode-switch" id="consoleMode"><button type="button" class="active" data-cmode="live">Live</button><button type="button" data-cmode="history">History</button></div><button class="btn ghost sm" id="clearLogBtn">Clear</button></div><div id="logBody"><div id="logList"><div class="log-empty">No runs yet. Press <b>Run</b> (⌘↵) to execute this workflow.</div></div><div id="historyList" style="display:none;overflow-y:auto;padding:6px 8px;border-right:1px solid var(--border);font-family:var(--mono);font-size:11.5px"></div><div id="outputWrap"><div class="out-head"><span>Output</span><button class="btn ghost sm" id="copyOutBtn" style="block-size:20px;font-size:10.5px">Copy</button></div><pre id="outputPre" class="empty">// output appears here</pre></div></div></section></div><div id="flowMenu" role="menu" aria-label="Workflow actions"></div><div id="toast" role="status" aria-live="polite"></div><script>
+"use strict";
+const $ = (s, el) => (el || document).querySelector(s);
+const esc = s => String(s == null ? "" : s).replace(/[&<>"']/g, c =>
+({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+let _uid = 1;
+const uid = p => p + "_" + (_uid++).toString(36) + Math.random().toString(36).slice(2, 6);
+/* ---------- Crisp SVG icons (no emoji clutter) ---------- */
+const ICONS = {
+webhook:    '<path d="M18 16.98h-5.99c-1.1 0-1.95.94-2.48 1.9A4 4 0 0 1 2 17c.01-.7.2-1.4.57-2"/><path d="m6 17 3.13-5.78c.53-.97.1-2.18-.5-3.1a4 4 0 1 1 6.89-4.06"/><path d="m12 6 3.13 5.73C15.66 12.7 16.9 13 18 13a4 4 0 0 1 0 8"/>',
+schedule:   '<circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/>',
+http:       '<circle cx="12" cy="12" r="10"/><line x1="2" y1="12" x2="22" y2="12"/><path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"/>',
+vutv:       '<rect x="2" y="7" width="20" height="14" rx="2"/><polyline points="17 2 12 7 7 2"/>',
+if:         '<line x1="6" y1="3" x2="6" y2="15"/><circle cx="18" cy="6" r="3"/><circle cx="6" cy="18" r="3"/><path d="M18 9a9 9 0 0 1-9 9"/>',
+switch:     '<polyline points="16 3 21 3 21 8"/><line x1="4" y1="20" x2="21" y2="3"/><polyline points="21 16 21 21 16 21"/><line x1="15" y1="15" x2="21" y2="21"/>',
+set:        '<path d="M12 20h9"/><path d="M16.5 3.5a2.12 2.12 0 0 1 3 3L7 19l-4 1 1-4Z"/>',
+code:       '<polyline points="16 18 22 12 16 6"/><polyline points="8 6 2 12 8 18"/>',
+filter:     '<polygon points="22 3 2 3 10 12.46 10 19 14 21 14 12.46 22 3"/>',
+sort:       '<path d="m3 16 4 4 4-4"/><path d="M7 20V4"/><path d="m21 8-4-4-4 4"/><path d="M17 4v16"/>',
+limit:      '<circle cx="6" cy="6" r="3"/><circle cx="6" cy="18" r="3"/><line x1="20" y1="4" x2="8.12" y2="15.88"/><line x1="14.47" y1="14.48" x2="20" y2="20"/>',
+splitmerge: '<rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/>',
+file:       '<path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/>',
+transform:  '<polyline points="17 1 21 5 17 9"/><path d="M3 11V9a4 4 0 0 1 4-4h14"/><polyline points="7 23 3 19 7 15"/><path d="M21 13v2a4 4 0 0 1-4 4H3"/>',
+bloodframe: '<ellipse cx="12" cy="5" rx="9" ry="3"/><path d="M3 5v14c0 1.66 4 3 9 3s9-1.34 9-3V5"/><path d="M3 12c0 1.66 4 3 9 3s9-1.34 9-3"/>',
+bloodsheet: '<rect x="3" y="3" width="18" height="18" rx="2"/><line x1="3" y1="9" x2="21" y2="9"/><line x1="3" y1="15" x2="21" y2="15"/><line x1="9" y1="3" x2="9" y2="21"/>',
+delay:      '<path d="M5 22h14"/><path d="M5 2h14"/><path d="M17 22v-4.172a2 2 0 0 0-.586-1.414L12 12l-4.414 4.414A2 2 0 0 0 7 17.828V22"/><path d="M7 2v4.172a2 2 0 0 0 .586 1.414L12 12l4.414-4.414A2 2 0 0 0 17 6.172V2"/>',
+ai:         '<path d="m12 3-1.912 5.813a2 2 0 0 1-1.275 1.275L3 12l5.813 1.912a2 2 0 0 1 1.275 1.275L12 21l1.912-5.813a2 2 0 0 1 1.275-1.275L21 12l-5.813-1.912a2 2 0 0 1-1.275-1.275L12 3Z"/>',
+mcp:        '<path d="M21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16z"/>'
+};
+const svgIcon = (type, sz) => `<svg width="${sz || 14}" height="${sz || 14}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">${ICONS[type] || '<circle cx="12" cy="12" r="6"/>'}</svg>`;
+/* ---------- Node catalogue (19 types synced with backend schema) ---------- */
+const NODE_DEFS = {
+webhook:    { label: "Webhook",      cat: "Triggers", perms: ["net"],         desc: "Start on an HTTP call",
+params: { payload: { name: "Asha", score: 82 } } },
+schedule:   { label: "Schedule",     cat: "Triggers", perms: ["time"],        desc: "Cron trigger metadata",
+params: { cron: "0 9 * * 1-5", timezone: "Asia/Kolkata" } },
+http:       { label: "HTTP Request", cat: "Actions",  perms: ["net"],         desc: "Call any REST API",
+params: { method: "GET", url: "https://api.example.com/data", headers: {} } },
+vutv:       { label: "Vu TV",        cat: "Actions",  perms: ["net"],         desc: "Direct MQTT-TLS control for VU/Hisense HiSmart TV (no daemon)",
+params: { host: "${env.TV_IP}", action: "status", value: "", port: 36669 } },
+file:       { label: "File",         cat: "Actions",  perms: ["fs"],          desc: "Read or write files in data/",
+params: { operation: "write", path: "data/result.json" } },
+code:       { label: "Code",         cat: "Actions",  perms: ["exec"],        desc: "Expression or opt-in shell command",
+params: { language: "expression", expression: "input" } },
+if:         { label: "If",           cat: "Logic",    perms: [],              desc: "Branch on true / false ports",
+params: { field: "score", operator: ">=", value: 50 } },
+switch:     { label: "Switch",       cat: "Logic",    perms: [],              desc: "Route by field value",
+params: { field: "kind" } },
+splitmerge: { label: "Split/Merge",  cat: "Logic",    perms: [],              desc: "Split array or merge objects",
+params: { mode: "split", field: "items" } },
+delay:      { label: "Delay",        cat: "Logic",    perms: ["time"],        desc: "Pause before next step",
+params: { ms: 250 } },
+set:        { label: "Set",          cat: "Data",     perms: [],              desc: "Assign fields via ${field}",
+params: { fields: { status: "processed" } } },
+filter:     { label: "Filter",       cat: "Data",     perms: [],              desc: "Keep matching items",
+params: { field: "score", operator: ">=", value: 50 } },
+sort:       { label: "Sort",         cat: "Data",     perms: [],              desc: "Order items by field",
+params: { field: "score", descending: true } },
+limit:      { label: "Limit",        cat: "Data",     perms: [],              desc: "Keep first N items",
+params: { count: 25 } },
+transform:  { label: "Transform",    cat: "Data",     perms: [],              desc: "csvToJson, jsonToCsv, or pick",
+params: { mode: "csvToJson" } },
+bloodframe: { label: "BloodFrame",   cat: "Data",     perms: ["fs"],          desc: "Run native DataFrame pipeline (no shell, low RAM)",
+params: { path: "data/earthquakes_10m.csv", pipeline: "groupby region sum mag | sort mag_sum desc | head 10", output: "", format: "auto" } },
+bloodsheet: { label: "BloodSheet",   cat: "Data",     perms: ["fs"],          desc: "Stream-evaluate CSV formulas or export XLSX",
+params: { operation: "eval", path: "data/live-earthquakes.csv", output: "data/evaluated.csv" } },
+ai:         { label: "AI Agent",     cat: "AI",       perms: ["net"],         desc: "OpenAI-compatible LLM step",
+params: { model: "gpt-4o-mini", prompt: "Summarize: ${text}", credential: "OPENAI_API_KEY" } },
+mcp:        { label: "MCP Tool",     cat: "AI",       perms: ["exec", "net"], desc: "Invoke stdio MCP tool",
+params: { command: "my-mcp-server", tool: "read_file", arguments: {} } }
+};
+const PERM_INFO = {
+net:  { label: "net",  blurb: "Network access" },
+fs:   { label: "fs",   blurb: "Filesystem inside data/" },
+exec: { label: "exec", blurb: "Shell / tool execution" },
+ai:   { label: "ai",   blurb: "AI API calls" },
+time: { label: "time", blurb: "Timers / schedules" }
+};
+const permBadges = perms => perms.length
+? perms.map(p => `<span class="perm ${p}" title="${PERM_INFO[p].blurb}">${PERM_INFO[p].label}</span>`).join("")
+: `<span class="perm none">sandbox-pure</span>`;
+/* ---------- Theme management ---------- */
+const THEME_KEY = "bloodflow_theme_v1";
+const SUN_SVG = '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="12" cy="12" r="5"/><line x1="12" y1="1" x2="12" y2="3"/><line x1="12" y1="21" x2="12" y2="23"/><line x1="4.22" y1="4.22" x2="5.64" y2="5.64"/><line x1="18.36" y1="18.36" x2="19.78" y2="19.78"/><line x1="1" y1="12" x2="3" y2="12"/><line x1="21" y1="12" x2="23" y2="12"/><line x1="4.22" y1="19.78" x2="5.64" y2="18.36"/><line x1="18.36" y1="5.64" x2="19.78" y2="4.22"/></svg>';
+const MOON_SVG = '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg>';
+function applyTheme(t) {
+document.documentElement.dataset.theme = t;
+$("#themeBtn").innerHTML = t === "dark" ? SUN_SVG : MOON_SVG;
+$("#themeBtn").title = t === "dark" ? "Switch to light theme" : "Switch to dark theme";
+try { localStorage.setItem(THEME_KEY, t); } catch (e) {}
+}
+applyTheme((() => {
+try { const s = localStorage.getItem(THEME_KEY); if (s === "light" || s === "dark") return s; } catch (e) {}
+return window.matchMedia && window.matchMedia("(prefers-color-scheme: light)").matches ? "light" : "dark";
+})());
+$("#themeBtn").onclick = () => applyTheme(document.documentElement.dataset.theme === "dark" ? "light" : "dark");
+/* ---------- Collapsible panels + resizable Inspector ---------- */
+let paletteOpen = true;
+let sideOpen = true;
+let activeTab = "inspector";
+let paramMode = "form"; // "form" | "json"
+function setPaletteOpen(open) {
+paletteOpen = !!open;
+$("#palette").classList.toggle("collapsed", !paletteOpen);
+$("#togglePaletteBtn").classList.toggle("active", paletteOpen);
+$("#fabNodes").classList.toggle("show", !paletteOpen);
+}
+function setSideOpen(open) {
+sideOpen = !!open;
+$("#side").classList.toggle("collapsed", !sideOpen);
+$("#sideResizer").classList.toggle("hidden", !sideOpen);
+$("#toggleSideBtn").classList.toggle("active", sideOpen);
+}
+function setSideTab(tab) {
+activeTab = tab;
+document.querySelectorAll(".side-tab").forEach(b => {
+const on = b.dataset.tab === tab;
+b.classList.toggle("active", on);
+b.setAttribute("aria-selected", on ? "true" : "false");
+});
+$("#tabInspector").style.display = tab === "inspector" ? "" : "none";
+$("#tabWorkflow").style.display = tab === "workflow" ? "" : "none";
+}
+function setLogOpen(open) {
+const p = $("#logPanel");
+p.classList.toggle("collapsed", !open);
+$("#logChevron").style.transform = open ? "rotate(0deg)" : "rotate(-90deg)";
+}
+$("#togglePaletteBtn").onclick = () => setPaletteOpen(!paletteOpen);
+$("#collapsePaletteBtn").onclick = () => setPaletteOpen(false);
+$("#fabNodes").onclick = () => { setPaletteOpen(true); $("#paletteSearch").focus(); };
+$("#toggleSideBtn").onclick = () => setSideOpen(!sideOpen);
+$("#collapseSideBtn").onclick = () => setSideOpen(false);
+document.querySelectorAll(".side-tab").forEach(b => b.onclick = () => setSideTab(b.dataset.tab));
+$("#logHead").onclick = ev => {
+if (ev.target.closest("#clearLogBtn,#consoleMode")) return;
+setLogOpen($("#logPanel").classList.contains("collapsed"));
+};
+// Drag-resize right inspector
+(() => {
+const resizer = $("#sideResizer"), side = $("#side");
+resizer.addEventListener("pointerdown", ev => {
+ev.preventDefault();
+const startX = ev.clientX, startW = side.getBoundingClientRect().width;
+side.classList.add("resizing");
+resizer.classList.add("dragging");
+const onMove = e2 => {
+const w = Math.min(540, Math.max(260, startW + (startX - e2.clientX)));
+side.style.setProperty("--side-w", w + "px");
+};
+const onUp = () => {
+side.classList.remove("resizing");
+resizer.classList.remove("dragging");
+document.removeEventListener("pointermove", onMove);
+document.removeEventListener("pointerup", onUp);
+};
+document.addEventListener("pointermove", onMove);
+document.addEventListener("pointerup", onUp);
+});
+})();
+/* ---------- Auth token helper ---------- */
+const TOKEN_KEY = "bloodflow_auth_token_v1";
+function getAuthToken() {
+const m = (location.hash || "").match(/token=([^&#]+)/);
+if (m) {
+const tok = decodeURIComponent(m[1]);
+try { sessionStorage.setItem(TOKEN_KEY, tok); } catch (e) {}
+try { history.replaceState(null, "", location.pathname + location.search); } catch (e) {}
+return tok;
+}
+try { return sessionStorage.getItem(TOKEN_KEY) || ""; } catch (e) { return ""; }
+}
+function setAuthToken(tok) { try { sessionStorage.setItem(TOKEN_KEY, tok || ""); } catch (e) {} }
+function authHeaders(extra) {
+const h = Object.assign({}, extra || {});
+const tok = getAuthToken();
+if (tok) h["Authorization"] = "Bearer " + tok;
+return h;
+}
+function promptForToken() {
+const entered = window.prompt("BloodFlow API Bearer token (from `bloodflow serve`):", getAuthToken());
+if (entered != null) { setAuthToken(entered.trim()); return entered.trim(); }
+return "";
+}
+/* ---------- State ---------- */
+let state = { name: "Untitled workflow", folder: "", description: "", nodes: [], edges: [], vars: {} };
+let selected = null;       // {kind:'node'|'edge', id}
+let nodeStatus = {};
+let pending = null;        // {kind:'from'|'to', id}
+let view = { x: 40, y: 40, scale: 1 };
+let addCount = 0;
+const canvas = $("#canvas"), world = $("#world"), edgesSvg = $("#edges"), nodesEl = $("#nodes");
+const NODE_W = 224, NODE_H = 58, PORT_Y = 29;
+const nodeById = id => state.nodes.find(n => n.id === id);
+const defOf = n => NODE_DEFS[n.type] || { label: n.type, cat: "Actions", perms: [], params: {} };
+function workflowJSON() {
+const out = {
+name: $("#wfName").value.trim() || "Untitled workflow",
+version: 1,
+nodes: state.nodes.map(n => ({ id: n.id, type: n.type, name: n.name, x: Math.round(n.x), y: Math.round(n.y), params: n.params })),
+edges: state.edges.map(e => {
+const o = { id: e.id, from: e.from, to: e.to };
+if (e.port) o.port = e.port;
+return o;
+})
+};
+if (state.folder) out.folder = state.folder;
+if (state.description) out.description = state.description;
+if (state.vars && typeof state.vars === "object" && Object.keys(state.vars).length > 0) out.vars = state.vars;
+return out;
+}
+const BF_DRAFT_KEY = "bloodflow_draft_v1";
+function saveLocalDraft() {
+try { localStorage.setItem(BF_DRAFT_KEY, JSON.stringify(workflowJSON())); } catch (e) {}
+}
+function markDirty(msg, clean) {
+$("#saveState").textContent = msg || "Unsaved";
+$("#saveChip").classList.toggle("dirty", !clean);
+saveLocalDraft();
+}
+/* ---------- Sample workflow ---------- */
+function sampleWorkflow() {
+_uid = 100;
+const N = (id, type, name, x, y, params) => ({ id, type, name, x, y, params });
+return {
+name: "Lead enrichment pipeline",
+nodes: [
+N("n_webhook", "webhook", "New lead", 60, 170, { payload: { name: "Asha", score: 82 } }),
+N("n_if", "if", "Qualified?", 340, 170, { field: "score", operator: ">=", value: 50 }),
+N("n_hot", "set", "Mark hot", 620, 95, { fields: { tier: "hot" } }),
+N("n_nurture", "set", "Mark nurture", 620, 245, { fields: { tier: "nurture" } }),
+N("n_file", "file", "Save lead", 900, 95, { operation: "write", path: "data/lead.json" })
+],
+edges: [
+{ id: "e1", from: "n_webhook", to: "n_if" },
+{ id: "e2", from: "n_if", to: "n_hot", port: "true" },
+{ id: "e3", from: "n_if", to: "n_nurture", port: "false" },
+{ id: "e4", from: "n_hot", to: "n_file" }
+]
+};
+}
+function normalizeWorkflow(raw) {
+if (!raw || typeof raw !== "object") return null;
+const w = raw.workflow && typeof raw.workflow === "object" ? raw.workflow : raw;
+if (!Array.isArray(w.nodes)) return null;
+const nodes = w.nodes.filter(n => n && NODE_DEFS[n.type]).map((n, i) => ({
+id: String(n.id || uid("n")), type: n.type,
+name: String(n.name || NODE_DEFS[n.type].label),
+x: +n.x || 60 + (i % 4) * 280, y: +n.y || 100 + Math.floor(i / 4) * 140,
+params: (n.params && typeof n.params === "object") ? n.params : JSON.parse(JSON.stringify(NODE_DEFS[n.type].params))
+}));
+const ids = new Set(nodes.map(n => n.id));
+const edges = (Array.isArray(w.edges) ? w.edges : []).map(e => ({
+id: String(e.id || uid("e")),
+from: String(e.from || e.source || ""),
+to: String(e.to || e.target || ""),
+port: e.port ? String(e.port) : ""
+})).filter(e => ids.has(e.from) && ids.has(e.to) && e.from !== e.to);
+const vars = (w.vars && typeof w.vars === "object" && !Array.isArray(w.vars)) ? w.vars : {};
+return {
+name: String(w.name || "Untitled workflow"),
+folder: w.folder ? String(w.folder) : "",
+description: w.description ? String(w.description) : "",
+nodes, edges, vars
+};
+}
+function loadWorkflow(wf, sourceLabel) {
+const w = normalizeWorkflow(wf);
+if (!w) { toast("Not a valid BloodFlow workflow.", true); return false; }
+state = w; selected = null; pending = null; nodeStatus = {};
+$("#wfName").value = w.name;
+syncEditorFolderSelect();
+renderAll(); fitView();
+markDirty(sourceLabel || "Loaded", true);
+return true;
+}
+/* ---------- Palette ---------- */
+function renderPalette(filter) {
+const q = (filter || "").trim().toLowerCase();
+const cats = {};
+Object.entries(NODE_DEFS).forEach(([type, d]) => {
+if (q && !(d.label + " " + type + " " + d.desc + " " + d.cat).toLowerCase().includes(q)) return;
+(cats[d.cat] = cats[d.cat] || []).push([type, d]);
+});
+$("#paletteList").innerHTML = Object.keys(cats).length
+? Object.entries(cats).map(([cat, items]) =>
+`<div class="palette-cat">${esc(cat)}</div>` + items.map(([type, d]) => `
+<button class="palette-item" draggable="true" data-type="${type}" title="${esc(d.desc)}${d.perms.length ? " · needs: " + d.perms.join(", ") : ""}"><span class="node-chip cat-${esc(d.cat)}">${svgIcon(type, 13)}</span><span class="pi-label">${esc(d.label)}</span><span class="pi-add">+</span></button>`).join("")).join("")
+: `<div class="empty-insp"><p>No nodes match “${esc(q)}”</p></div>`;
+document.querySelectorAll(".palette-item").forEach(el => {
+el.addEventListener("click", () => addNode(el.dataset.type));
+el.addEventListener("dragstart", ev => ev.dataTransfer.setData("text/bloodflow-node", el.dataset.type));
+});
+}
+function addNode(type, at) {
+const d = NODE_DEFS[type]; if (!d) return;
+const wrap = $("#canvasWrap").getBoundingClientRect();
+const cx = at ? at.x : (wrap.width / 2 - view.x) / view.scale - NODE_W / 2 + (addCount % 5) * 24;
+const cy = at ? at.y : (wrap.height / 2 - view.y) / view.scale - NODE_H / 2 + (addCount % 5) * 24;
+addCount++;
+const n = {
+id: uid("n"), type, name: d.label,
+x: Math.max(20, Math.round(cx)), y: Math.max(20, Math.round(cy)),
+params: JSON.parse(JSON.stringify(d.params))
+};
+state.nodes.push(n);
+selected = { kind: "node", id: n.id };
+setSideTab("inspector");
+if (!sideOpen) setSideOpen(true);
+renderAll(); markDirty();
+toast(`Added ${d.label}`);
+}
+/* ---------- Minimal Node Subtitle ---------- */
+function conciseSub(n) {
+const p = n.params || {};
+if ((n.type === "if" || n.type === "filter") && p.field) return { text: `${p.field} ${p.operator || "=="} ${p.value ?? ""}`.trim(), mono: true };
+if (n.type === "http" && p.url) return { text: `${p.method || "GET"} ${String(p.url).replace(/^https?:\/\//, "")}`, mono: true };
+if (n.type === "vutv") return { text: `${(p.action || "status").replace("_", " ")}${p.value !== "" && p.value != null ? " · " + p.value : ""}`, mono: true };
+if (n.type === "file" && p.path) return { text: `${p.operation || "read"} · ${p.path}`, mono: true };
+if (n.type === "sort" && p.field) return { text: `${p.field} ${p.descending || p.order === "desc" ? "↓" : "↑"}`, mono: true };
+if (n.type === "limit" && p.count != null) return { text: `top ${p.count}`, mono: true };
+if (n.type === "transform" && p.mode) return { text: String(p.mode), mono: true };
+if (n.type === "bloodframe") return { text: p.pipeline || p.path || "DataFrame", mono: true };
+if (n.type === "bloodsheet") return { text: `${p.operation || "eval"} · ${p.output || p.path || ""}`.trim(), mono: true };
+if (n.type === "set" && p.fields && typeof p.fields === "object") {
+const keys = Object.keys(p.fields);
+if (keys.length) return { text: keys.map(k => `${k}=${p.fields[k]}`).join(", "), mono: true };
+}
+if (n.type === "delay" && p.ms != null) return { text: `${p.ms}ms`, mono: true };
+if (n.type === "schedule" && p.cron) return { text: p.cron, mono: true };
+if (n.type === "ai" && p.model) return { text: p.model, mono: true };
+if (n.type === "mcp" && p.tool) return { text: p.tool, mono: true };
+return { text: defOf(n).label, mono: false };
+}
+function renderNodes() {
+const shieldSvg = '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>';
+nodesEl.innerHTML = state.nodes.map(n => {
+const d = defOf(n), st = nodeStatus[n.id] || "";
+const armed = pending && pending.id === n.id;
+const isSel = selected && selected.kind === "node" && selected.id === n.id;
+const sub = conciseSub(n);
+const permDot = d.perms.length
+? `<span class="node-perm-dot" title="Permissions: ${esc(d.perms.join(", "))}">${shieldSvg}</span>` : "";
+return `<div class="node ${isSel ? "selected" : ""} ${st ? "st-" + esc(st) : ""}"
+data-id="${esc(n.id)}" style="left:${n.x}px;top:${n.y}px"><div class="port in ${armed && pending.kind === "to" ? "armed" : ""}" data-port="in" data-id="${esc(n.id)}" title="Input port"></div><span class="node-chip cat-${esc(d.cat)}">${svgIcon(n.type, 15)}</span><span class="node-main"><span class="node-name">${esc(n.name)}</span><span class="node-sub ${sub.mono ? "" : "is-type"}">${esc(sub.text)}</span></span><span class="node-right">
+${permDot}
+<span class="node-status" title="${esc(st || "idle")}"></span></span><div class="port out ${armed && pending.kind === "from" ? "armed" : ""}" data-port="out" data-id="${esc(n.id)}" title="Output port"></div></div>`;
+}).join("");
+$("#emptyState").classList.toggle("show", state.nodes.length === 0);
+bindNodeEvents();
+}
+const portPos = (n, side) => ({ x: n.x + (side === "out" ? NODE_W : 0), y: n.y + PORT_Y });
+function edgePath(a, b) {
+const dx = Math.max(54, Math.abs(b.x - a.x) * 0.45);
+return `M ${a.x} ${a.y} C ${a.x + dx} ${a.y}, ${b.x - dx} ${b.y}, ${b.x} ${b.y}`;
+}
+function renderEdges(tempTo) {
+let html = `<defs><marker id="arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M0 1L10 5L0 9z" fill="var(--edge)"></path></marker><marker id="arrow-sel" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M0 1L10 5L0 9z" fill="var(--accent)"></path></marker><marker id="arrow-run" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M0 1L10 5L0 9z" fill="var(--warn)"></path></marker><marker id="arrow-ok" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M0 1L10 5L0 9z" fill="var(--ok)"></path></marker></defs>`;
+html += state.edges.map(e => {
+const a = nodeById(e.from), b = nodeById(e.to);
+if (!a || !b) return "";
+const p1 = portPos(a, "out"), p2 = portPos(b, "in");
+const d = edgePath(p1, p2);
+const sel = selected && selected.kind === "edge" && selected.id === e.id;
+let label = "";
+if (e.port) {
+const mx = (p1.x + p2.x) / 2, my = (p1.y + p2.y) / 2;
+const w = Math.max(36, e.port.length * 7 + 14);
+const col = e.port === "error" ? "var(--err)" : e.port === "true" ? "var(--ok)" : "var(--text-2)";
+label = `<rect class="edge-pill-rect" x="${mx - w / 2}" y="${my - 10}" width="${w}" height="20" rx="10"></rect><text class="edge-pill-text" x="${mx}" y="${my + 3.5}" text-anchor="middle" fill="${col}">${esc(e.port)}</text>`;
+}
+const stFrom = nodeStatus[e.from] || "", stTo = nodeStatus[e.to] || "";
+const runCls = stTo === "running" ? "edge-running"
+: (stFrom === "success" && stTo === "error") ? "edge-err"
+: (stFrom === "success" && stTo === "success") ? "edge-ok" : "";
+const marker = sel ? "arrow-sel" : runCls === "edge-running" ? "arrow-run" : runCls === "edge-ok" ? "arrow-ok" : "arrow";
+return `<g class="${sel ? "selected " : ""}${runCls}" data-edge="${esc(e.id)}"><path class="edge-hit" d="${d}"></path><path class="edge" d="${d}" marker-end="url(#${marker})"></path>${label}</g>`;
+}).join("");
+if (pending && tempTo) {
+const n = nodeById(pending.id);
+if (n) {
+const p = portPos(n, pending.kind === "from" ? "out" : "in");
+const d = pending.kind === "from" ? edgePath(p, tempTo) : edgePath(tempTo, p);
+html += `<path class="edge-temp" d="${d}"></path>`;
+}
+}
+edgesSvg.innerHTML = html;
+edgesSvg.querySelectorAll("g[data-edge]").forEach(g =>
+g.addEventListener("pointerdown", ev => {
+ev.stopPropagation();
+selected = { kind: "edge", id: g.dataset.edge };
+setSideTab("inspector");
+if (!sideOpen) setSideOpen(true);
+renderAll();
+}));
+}
+function applyView() {
+world.style.transform = `translate(${view.x}px,${view.y}px) scale(${view.scale})`;
+canvas.style.backgroundPosition = `${view.x}px ${view.y}px`;
+canvas.style.backgroundSize = `${22 * view.scale}px ${22 * view.scale}px`;
+$("#zoomLabel").textContent = Math.round(view.scale * 100) + "%";
+}
+function toWorld(clientX, clientY) {
+const r = canvas.getBoundingClientRect();
+return { x: (clientX - r.left - view.x) / view.scale, y: (clientY - r.top - view.y) / view.scale };
+}
+function fitView() {
+if (!state.nodes.length) { view = { x: 40, y: 40, scale: 1 }; applyView(); return; }
+const wrap = $("#canvasWrap").getBoundingClientRect();
+if (!wrap.width || !wrap.height) return;
+const minX = Math.min(...state.nodes.map(n => n.x)), minY = Math.min(...state.nodes.map(n => n.y));
+const maxX = Math.max(...state.nodes.map(n => n.x + NODE_W)), maxY = Math.max(...state.nodes.map(n => n.y + NODE_H));
+const bw = Math.max(1, maxX - minX), bh = Math.max(1, maxY - minY);
+const scale = Math.min(1.05, Math.max(0.3, Math.min((wrap.width - 110) / bw, (wrap.height - 110) / bh)));
+view = {
+scale,
+x: (wrap.width - bw * scale) / 2 - minX * scale,
+y: (wrap.height - bh * scale) / 2 - minY * scale
+};
+applyView();
+}
+function autoLayout() {
+if (!state.nodes.length) return;
+const rank = {};
+const indeg = {};
+state.nodes.forEach(n => { rank[n.id] = 0; indeg[n.id] = 0; });
+state.edges.forEach(e => { if (indeg[e.to] != null) indeg[e.to]++; });
+const q = state.nodes.filter(n => indeg[n.id] === 0).map(n => n.id);
+const visited = new Set();
+while (q.length) {
+const id = q.shift();
+if (visited.has(id)) continue;
+visited.add(id);
+state.edges.filter(e => e.from === id).forEach(e => {
+rank[e.to] = Math.max(rank[e.to], rank[id] + 1);
+indeg[e.to]--;
+if (indeg[e.to] <= 0) q.push(e.to);
+});
+}
+const cols = {};
+state.nodes.forEach(n => (cols[rank[n.id]] = cols[rank[n.id]] || []).push(n));
+const xGap = 290, yGap = 108;
+Object.keys(cols).map(Number).sort((a, b) => a - b).forEach(c => {
+const list = cols[c];
+const startY = 180 - ((list.length - 1) * yGap) / 2;
+list.forEach((n, idx) => { n.x = 60 + c * xGap; n.y = Math.max(40, Math.round(startY + idx * yGap)); });
+});
+markDirty(); renderAll(); fitView();
+toast("Canvas arranged");
+}
+/* ---------- Interactions: drag, pan, connect ---------- */
+function bindNodeEvents() {
+nodesEl.querySelectorAll(".node").forEach(el => {
+const id = el.dataset.id;
+el.addEventListener("pointerdown", ev => {
+if (ev.target.classList.contains("port")) return;
+ev.stopPropagation();
+selected = { kind: "node", id };
+setSideTab("inspector");
+if (!sideOpen) setSideOpen(true);
+const n = nodeById(id), start = toWorld(ev.clientX, ev.clientY);
+const orig = { x: n.x, y: n.y }; let moved = false;
+const move = e2 => {
+const p = toWorld(e2.clientX, e2.clientY);
+n.x = Math.max(10, Math.round(orig.x + p.x - start.x));
+n.y = Math.max(10, Math.round(orig.y + p.y - start.y));
+if (Math.abs(p.x - start.x) + Math.abs(p.y - start.y) > 2) moved = true;
+el.style.left = n.x + "px"; el.style.top = n.y + "px";
+renderEdges();
+};
+const up = () => {
+document.removeEventListener("pointermove", move);
+document.removeEventListener("pointerup", up);
+if (moved) markDirty();
+renderAll();
+};
+document.addEventListener("pointermove", move);
+document.addEventListener("pointerup", up);
+renderNodesSelection(); renderConfig();
+});
+});
+nodesEl.querySelectorAll(".port").forEach(el => {
+el.addEventListener("pointerdown", ev => {
+ev.stopPropagation(); ev.preventDefault();
+onPortClick(el.dataset.id, el.dataset.port);
+});
+});
+}
+function renderNodesSelection() {
+nodesEl.querySelectorAll(".node").forEach(el =>
+el.classList.toggle("selected", !!(selected && selected.kind === "node" && selected.id === el.dataset.id)));
+}
+function onPortClick(id, side) {
+const kind = side === "out" ? "from" : "to";
+if (!pending) pending = { kind, id };
+else if (pending.id === id && pending.kind === kind) pending = null;
+else if (pending.kind === kind) pending = { kind, id };
+else {
+const from = pending.kind === "from" ? pending.id : id;
+const to = pending.kind === "from" ? id : pending.id;
+pending = null;
+if (from === to) toast("A node cannot connect to itself.", true);
+else if (state.edges.some(e => e.from === from && e.to === to)) toast("Already connected.", true);
+else {
+const edge = { id: uid("e"), from, to };
+state.edges.push(edge);
+selected = { kind: "edge", id: edge.id };
+markDirty();
+toast(`Connected ${nodeById(from).name} → ${nodeById(to).name}`);
+}
+}
+canvas.classList.toggle("connecting", !!pending);
+$("#connectBanner").classList.toggle("show", !!pending);
+renderAll();
+}
+canvas.addEventListener("pointerdown", ev => {
+if (ev.target !== canvas && ev.target !== world && ev.target !== edgesSvg && ev.target !== nodesEl) return;
+const sx = ev.clientX, sy = ev.clientY, ox = view.x, oy = view.y; let moved = false;
+canvas.classList.add("panning");
+const move = e2 => {
+view.x = ox + e2.clientX - sx; view.y = oy + e2.clientY - sy;
+if (Math.abs(e2.clientX - sx) + Math.abs(e2.clientY - sy) > 3) moved = true;
+applyView();
+};
+const up = () => {
+document.removeEventListener("pointermove", move);
+document.removeEventListener("pointerup", up);
+canvas.classList.remove("panning");
+if (!moved) {
+selected = null; pending = null;
+canvas.classList.remove("connecting");
+$("#connectBanner").classList.remove("show");
+renderAll();
+}
+};
+document.addEventListener("pointermove", move);
+document.addEventListener("pointerup", up);
+});
+canvas.addEventListener("pointermove", ev => { if (pending) renderEdges(toWorld(ev.clientX, ev.clientY)); });
+canvas.addEventListener("wheel", ev => {
+ev.preventDefault();
+const before = toWorld(ev.clientX, ev.clientY);
+view.scale = Math.min(1.8, Math.max(0.25, view.scale * (ev.deltaY < 0 ? 1.08 : 0.93)));
+const r = canvas.getBoundingClientRect();
+view.x = ev.clientX - r.left - before.x * view.scale;
+view.y = ev.clientY - r.top - before.y * view.scale;
+applyView();
+}, { passive: false });
+canvas.addEventListener("dragover", ev => ev.preventDefault());
+canvas.addEventListener("drop", ev => {
+ev.preventDefault();
+const type = ev.dataTransfer.getData("text/bloodflow-node");
+if (type) { const p = toWorld(ev.clientX, ev.clientY); addNode(type, { x: p.x - NODE_W / 2, y: p.y - NODE_H / 2 }); }
+});
+$("#zoomIn").onclick = () => { view.scale = Math.min(1.8, view.scale * 1.15); applyView(); };
+$("#zoomOut").onclick = () => { view.scale = Math.max(0.25, view.scale / 1.15); applyView(); };
+$("#zoomLabel").onclick = () => { view = { x: 40, y: 40, scale: 1 }; applyView(); };
+$("#fitBtn").onclick = fitView;
+$("#tidyBtn").onclick = autoLayout;
+function deleteSelected() {
+if (!selected) return;
+if (selected.kind === "node") {
+const n = nodeById(selected.id);
+state.nodes = state.nodes.filter(x => x.id !== selected.id);
+state.edges = state.edges.filter(e => e.from !== selected.id && e.to !== selected.id);
+delete nodeStatus[selected.id];
+toast(`Deleted "${n ? n.name : selected.id}"`);
+} else {
+state.edges = state.edges.filter(e => e.id !== selected.id);
+toast("Connection removed");
+}
+selected = null; markDirty(); renderAll();
+}
+document.addEventListener("keydown", ev => {
+const tag = (document.activeElement || {}).tagName;
+const typing = tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT";
+if ((ev.metaKey || ev.ctrlKey) && ev.key.toLowerCase() === "s") {
+ev.preventDefault();
+if (appView === "settings") saveSettings();
+else if (appView === "editor") saveWorkflowServer();
+return;
+}
+if (appView !== "editor") return;
+if ((ev.metaKey || ev.ctrlKey) && ev.key === "Enter") { ev.preventDefault(); runWorkflow(); return; }
+if ((ev.metaKey || ev.ctrlKey) && ev.key.toLowerCase() === "d" && !typing && selected && selected.kind === "node") {
+ev.preventDefault();
+const n = nodeById(selected.id);
+if (n) {
+const copy = JSON.parse(JSON.stringify(n));
+copy.id = uid("n"); copy.name = n.name + " copy"; copy.x += 36; copy.y += 36;
+state.nodes.push(copy); selected = { kind: "node", id: copy.id };
+markDirty(); renderAll(); toast("Duplicated node");
+}
+return;
+}
+if (ev.key === "Escape") {
+if (pending) { pending = null; canvas.classList.remove("connecting"); $("#connectBanner").classList.remove("show"); renderAll(); }
+else if (!typing && selected) { selected = null; renderAll(); }
+return;
+}
+if (typing) return;
+if (ev.key === "[") { ev.preventDefault(); setPaletteOpen(!paletteOpen); }
+else if (ev.key === "]") { ev.preventDefault(); setSideOpen(!sideOpen); }
+else if (ev.key === "`") { ev.preventDefault(); setLogOpen($("#logPanel").classList.contains("collapsed")); }
+else if ((ev.key === "Delete" || ev.key === "Backspace") && selected) { ev.preventDefault(); deleteSelected(); }
+});
+/* ---------- Workflow tab summary ---------- */
+function renderSummary() {
+const byPerm = {};
+state.nodes.forEach(n => defOf(n).perms.forEach(p => (byPerm[p] = byPerm[p] || []).push(n.name)));
+const perms = Object.keys(byPerm);
+$("#permSummary").innerHTML = perms.length
+? perms.sort().map(p => `<div class="perm-row"><span class="perm ${p}">${PERM_INFO[p].label}</span><span class="who" title="${esc(byPerm[p].join(", "))}">${esc(byPerm[p].join(", "))}</span><span class="count">×${byPerm[p].length}</span></div>`).join("")
+: `<div class="perm-safe">✓ Pure sandbox — no external permissions.</div>`;
+$("#permVerdict").textContent = perms.length ? perms.join(" · ") : "pure";
+$("#statNodes").textContent = state.nodes.length;
+$("#statEdges").textContent = state.edges.length;
+$("#statPerms").textContent = perms.length;
+}
+/* ---------- Inspector: Structured Form + JSON Editor ---------- */
+const SELECT_OPTIONS = {
+method: ["GET", "POST", "PUT", "PATCH", "DELETE"],
+operator: ["==", "!=", ">", ">=", "<", "<=", "contains", "startsWith", "endsWith", "exists"],
+operation: ["read", "write", "append", "eval", "export-xlsx"],
+action: ["status", "turn_on", "turn_off", "power_toggle", "launch", "volume", "key", "sources"],
+format: ["auto", "json", "csv"],
+mode: ["csvToJson", "jsonToCsv", "pick", "split", "merge"],
+order: ["asc", "desc"],
+language: ["expression", "shell"]
+};
+function renderParamForm(n) {
+const p = n.params || {};
+const keys = Object.keys(p);
+if (!keys.length) return `<div style="color:var(--text-3);font-size:12px;padding:8px 0">No parameters. Switch to JSON to add fields.</div>`;
+return keys.map(k => {
+const v = p[k];
+if (SELECT_OPTIONS[k] && typeof v === "string") {
+const opts = SELECT_OPTIONS[k].includes(v) ? SELECT_OPTIONS[k] : [v, ...SELECT_OPTIONS[k]];
+return `<div class="field"><label>${esc(k)}</label><select class="sel" data-pkey="${esc(k)}" data-ptype="str">${opts.map(o => `<option value="${esc(o)}"${o === v ? " selected" : ""}>${esc(o)}</option>`).join("")}</select></div>`;
+}
+if (typeof v === "boolean") {
+return `<div class="field"><label class="toggle-row"><span>${esc(k)}</span><input type="checkbox" data-pkey="${esc(k)}" data-ptype="bool"${v ? " checked" : ""}></label></div>`;
+}
+if (typeof v === "number") {
+return `<div class="field"><label>${esc(k)}</label><input class="inp" type="number" step="any" data-pkey="${esc(k)}" data-ptype="num" value="${esc(v)}"></div>`;
+}
+if (typeof v === "string") {
+const multiline = v.length > 55 || k === "prompt" || k === "expression" || k === "command" || k === "pipeline";
+return multiline
+? `<div class="field"><label>${esc(k)}</label><textarea class="tx" rows="3" data-pkey="${esc(k)}" data-ptype="str" spellcheck="false">${esc(v)}</textarea></div>`
+: `<div class="field"><label>${esc(k)}</label><input class="inp" type="text" data-pkey="${esc(k)}" data-ptype="str" value="${esc(v)}" spellcheck="false"></div>`;
+}
+return `<div class="field"><label>${esc(k)} <span style="color:var(--text-3);font-weight:400">(JSON)</span></label><textarea class="tx" rows="3" data-pkey="${esc(k)}" data-ptype="json" spellcheck="false">${esc(JSON.stringify(v, null, 2))}</textarea></div>`;
+}).join("");
+}
+function renderConfig() {
+const panel = $("#configPanel");
+if (selected && selected.kind === "edge") {
+const e = state.edges.find(x => x.id === selected.id);
+if (!e) { selected = null; return renderConfig(); }
+panel.innerHTML = `<div class="insp-header"><div class="insp-title"><b>Connection</b><span>${esc(nodeById(e.from)?.name || e.from)} → ${esc(nodeById(e.to)?.name || e.to)}</span></div></div><div class="field"><label>Branch port</label><input class="inp" type="text" id="edgePortInput" value="${esc(e.port || "")}" placeholder="default, true, false, error…" spellcheck="false"><div class="btn-row" style="margin-block-start:8px"><button class="btn sm" data-setport="">default</button><button class="btn sm" data-setport="true">true</button><button class="btn sm" data-setport="false">false</button><button class="btn sm" data-setport="error">error</button></div></div><div class="btn-row" style="margin-block-start:16px"><button class="btn danger" id="delEdgeBtn">Delete connection</button></div>`;
+const inp = $("#edgePortInput");
+inp.addEventListener("input", () => {
+const v = inp.value.trim();
+if (v) e.port = v; else delete e.port;
+markDirty(); renderEdges();
+});
+panel.querySelectorAll("[data-setport]").forEach(b => b.onclick = () => {
+inp.value = b.dataset.setport;
+inp.dispatchEvent(new Event("input"));
+});
+$("#delEdgeBtn").onclick = deleteSelected;
+return;
+}
+const n = selected && selected.kind === "node" ? nodeById(selected.id) : null;
+if (!n) {
+panel.innerHTML = `<div class="empty-insp"><svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" style="margin:0 auto;opacity:.45"><circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="3"/></svg><b>Nothing selected</b><p>Click a node or edge on the canvas to configure its parameters. Connect ports by clicking an output dot, then an input dot.</p></div>`;
+return;
+}
+const d = defOf(n);
+panel.innerHTML = `
+<div class="insp-header"><span class="node-chip cat-${esc(d.cat)}" style="inline-size:30px;block-size:30px;flex-basis:30px">${svgIcon(n.type, 14)}</span><div class="insp-title"><b>${esc(d.label)}</b><span>${esc(n.id)}</span></div><div class="perm-list">${permBadges(d.perms)}</div></div><div class="field"><label for="cfgName">Name</label><input class="inp" type="text" id="cfgName" value="${esc(n.name)}" spellcheck="false"></div><div class="field"><div class="field-label-row"><label>Parameters</label><div class="mode-switch"><button type="button" class="${paramMode === "form" ? "active" : ""}" data-pmode="form">Form</button><button type="button" class="${paramMode === "json" ? "active" : ""}" data-pmode="json">JSON</button></div></div><div id="paramBody">
+${paramMode === "form" ? renderParamForm(n) : `
+<textarea class="tx" id="paramsEditor" rows="11" spellcheck="false">${esc(JSON.stringify(n.params, null, 2))}</textarea><div class="json-msg ok" id="jsonMsg">Valid JSON</div>`}
+</div></div><div class="btn-row" style="margin-block-start:14px"><button class="btn" id="dupNodeBtn">Duplicate</button>
+${paramMode === "json" ? '<button class="btn" id="formatBtn">Format</button>' : ""}
+<button class="btn danger" id="delNodeBtn">Delete</button></div>`;
+$("#cfgName").addEventListener("input", ev => {
+n.name = ev.target.value; markDirty(); renderNodes(); renderSummary();
+});
+panel.querySelectorAll("[data-pmode]").forEach(b => b.onclick = () => {
+paramMode = b.dataset.pmode;
+renderConfig();
+});
+if (paramMode === "form") {
+panel.querySelectorAll("[data-pkey]").forEach(el => {
+const key = el.dataset.pkey, ptype = el.dataset.ptype;
+const evName = ptype === "bool" || el.tagName === "SELECT" ? "change" : "input";
+el.addEventListener(evName, () => {
+if (ptype === "bool") n.params[key] = el.checked;
+else if (ptype === "num") {
+const num = Number(el.value);
+if (!Number.isNaN(num)) n.params[key] = num;
+} else if (ptype === "json") {
+try { n.params[key] = JSON.parse(el.value); el.classList.remove("invalid"); }
+catch (err) { el.classList.add("invalid"); return; }
+} else {
+n.params[key] = el.value;
+}
+markDirty(); renderNodes();
+});
+});
+} else {
+const editor = $("#paramsEditor"), msg = $("#jsonMsg");
+editor.addEventListener("input", () => {
+try {
+const parsed = JSON.parse(editor.value);
+if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new Error("Must be a JSON object");
+n.params = parsed;
+editor.classList.remove("invalid");
+msg.className = "json-msg ok"; msg.textContent = "Valid JSON";
+markDirty(); renderNodes();
+} catch (err) {
+editor.classList.add("invalid");
+msg.className = "json-msg err"; msg.textContent = err.message;
+}
+});
+editor.addEventListener("keydown", ev => {
+if (ev.key === "Tab") {
+ev.preventDefault();
+const s = editor.selectionStart;
+editor.setRangeText("  ", s, editor.selectionEnd, "end");
+editor.dispatchEvent(new Event("input"));
+}
+});
+$("#formatBtn").onclick = () => {
+try { editor.value = JSON.stringify(JSON.parse(editor.value), null, 2); editor.dispatchEvent(new Event("input")); }
+catch (e) { toast("Fix JSON first: " + e.message, true); }
+};
+}
+$("#dupNodeBtn").onclick = () => {
+const copy = JSON.parse(JSON.stringify(n));
+copy.id = uid("n"); copy.name = n.name + " copy"; copy.x += 36; copy.y += 36;
+state.nodes.push(copy); selected = { kind: "node", id: copy.id };
+markDirty(); renderAll();
+};
+$("#delNodeBtn").onclick = deleteSelected;
+}
+function renderAll() { renderNodes(); renderEdges(); renderSummary(); renderConfig(); applyView(); }
+/* ---------- Toast + Console ---------- */
+let toastTimer = null;
+function toast(msg, isErr) {
+const t = $("#toast");
+t.textContent = msg; t.className = "show" + (isErr ? " err" : "");
+clearTimeout(toastTimer);
+toastTimer = setTimeout(() => { t.className = ""; }, 3000);
+}
+const nowTime = () => new Date().toLocaleTimeString([], { hour12: false });
+function addLog(tag, title, detail, nodeId) {
+const list = $("#logList");
+const empty = list.querySelector(".log-empty"); if (empty) empty.remove();
+const div = document.createElement("div");
+div.className = "log-entry";
+div.innerHTML = `<span class="t">${nowTime()}</span><span class="tag ${esc(tag)}">${esc(tag)}</span><span class="msg"><b>${esc(title)}</b>${detail ? " — " + esc(detail) : ""}</span>`;
+if (nodeId) {
+div.title = "Select node";
+div.onclick = () => { selected = { kind: "node", id: nodeId }; setSideTab("inspector"); if (!sideOpen) setSideOpen(true); renderAll(); };
+}
+list.appendChild(div);
+list.scrollTop = list.scrollHeight;
+}
+function setRunStatus(status, meta) {
+const pill = $("#runStatus");
+pill.textContent = status;
+pill.className = "pill " + (status === "Running" ? "running" : status === "Success" ? "success" : status === "Error" ? "error" : "");
+$("#runMeta").textContent = meta || "";
+}
+$("#clearLogBtn").onclick = () => {
+$("#logList").innerHTML = `<div class="log-empty">Log cleared.</div>`;
+$("#outputPre").textContent = "// output appears here";
+$("#outputPre").classList.add("empty");
+nodeStatus = {}; setRunStatus("Idle"); renderNodes();
+};
+$("#copyOutBtn").onclick = () => {
+const txt = $("#outputPre").textContent;
+if (navigator.clipboard) navigator.clipboard.writeText(txt).then(() => toast("Output copied"));
+};
+/* ---------- Run: POST /api/run ---------- */
+const normStatus = s => {
+s = String(s || "").toLowerCase();
+if (["success", "ok", "done", "completed", "passed"].includes(s)) return "success";
+if (["error", "failed", "failure"].includes(s)) return "error";
+if (["skipped", "skip", "cancelled"].includes(s)) return "skipped";
+if (["running", "started", "pending"].includes(s)) return "running";
+return s || "info";
+};
+const shortJSON = v => {
+if (v == null) return "";
+const s = typeof v === "string" ? v : JSON.stringify(v);
+return s.length > 220 ? s.slice(0, 220) + "…" : s;
+};
+function topoOrderIds() {
+const indeg = {};
+state.nodes.forEach(n => indeg[n.id] = 0);
+state.edges.forEach(e => { if (indeg[e.to] != null) indeg[e.to]++; });
+const q = state.nodes.filter(n => indeg[n.id] === 0).map(n => n.id);
+const out = [], seen = new Set();
+while (q.length) {
+const id = q.shift();
+if (seen.has(id)) continue;
+seen.add(id); out.push(id);
+state.edges.filter(e => e.from === id).forEach(e => {
+indeg[e.to]--;
+if (indeg[e.to] <= 0) q.push(e.to);
+});
+}
+state.nodes.forEach(n => { if (!seen.has(n.id)) out.push(n.id); });
+return out;
+}
+const sleepMs = ms => new Promise(r => setTimeout(r, ms));
+let running = false;
+async function runWorkflow() {
+if (running) return;
+if (!state.nodes.length) { toast("Add at least one node first.", true); return; }
+running = true;
+setLogOpen(true);
+const btn = $("#runBtn");
+const order = topoOrderIds();
+btn.disabled = true;
+nodeStatus = {};
+if (order.length) nodeStatus[order[0]] = "running";
+renderNodes(); renderEdges();
+const t0 = performance.now();
+let stepIdx = 0;
+setRunStatus("Running", `${nodeById(order[0])?.name || "step 1"} · 0.0s`);
+addLog("running", "Run started", `${workflowJSON().name} · ${state.nodes.length} nodes`);
+/* Live elapsed timer & progressive active-node pulse while server executes */
+let lastAdvance = t0;
+const tickTimer = setInterval(() => {
+const now = performance.now();
+const sec = ((now - t0) / 1000).toFixed(1) + "s";
+btn.textContent = `Running ${sec}`;
+/* Advance active node highlight periodically on multi-second runs so progress is visible */
+if (order.length > 1 && now - lastAdvance >= 550 && stepIdx < order.length - 1) {
+nodeStatus[order[stepIdx]] = "success";
+stepIdx++;
+nodeStatus[order[stepIdx]] = "running";
+lastAdvance = now;
+renderNodes(); renderEdges();
+}
+const curNode = nodeById(order[stepIdx]);
+setRunStatus("Running", `${curNode ? curNode.name : "running"} · ${sec}`);
+}, 100);
+try {
+let res = await fetch("/api/run", {
+method: "POST",
+headers: authHeaders({ "Content-Type": "application/json" }),
+body: JSON.stringify({ workflow: workflowJSON() })
+});
+if (res.status === 401 && promptForToken()) {
+res = await fetch("/api/run", {
+method: "POST",
+headers: authHeaders({ "Content-Type": "application/json" }),
+body: JSON.stringify({ workflow: workflowJSON() })
+});
+}
+clearInterval(tickTimer);
+const serverMs = Math.round(performance.now() - t0);
+const text = await res.text();
+let data = null;
+try { data = JSON.parse(text); } catch (e) {}
+if (!res.ok) throw new Error(`HTTP ${res.status}${data && data.error ? ": " + data.error : ""}`);
+if (!data || typeof data !== "object") throw new Error("Invalid JSON response");
+/* Replay exact per-node trace step-by-step so each node highlights clearly */
+nodeStatus = {};
+const logs = Array.isArray(data.logs) ? data.logs : [];
+const beatMs = logs.length > 1 ? Math.min(130, Math.max(55, Math.floor(650 / logs.length))) : 90;
+for (const entry of logs) {
+const st = normStatus(entry.status);
+const node = nodeById(entry.node) || state.nodes.find(n => n.name === entry.node);
+if (node) {
+nodeStatus[node.id] = "running";
+setRunStatus("Running", `${node.name}…`);
+renderNodes(); renderEdges();
+await sleepMs(beatMs);
+nodeStatus[node.id] = st === "info" ? "success" : st;
+}
+const detail = st === "error"
+? [entry.message || entry.error || "", entry.output != null ? shortJSON(entry.output) : ""].filter(Boolean).join(" — ")
+: shortJSON(entry.output != null ? entry.output : entry.message || entry.error || "");
+addLog(st, node ? node.name : String(entry.node || "node"), detail, node && node.id);
+renderNodes(); renderEdges();
+}
+state.nodes.forEach(n => { if (!nodeStatus[n.id]) nodeStatus[n.id] = "skipped"; });
+const ok = normStatus(data.status) !== "error";
+const ms = serverMs >= 1000 ? (serverMs / 1000).toFixed(2) + "s" : serverMs + "ms";
+setRunStatus(ok ? "Success" : "Error", `${ms} · ${logs.length} steps`);
+addLog(ok ? "success" : "error", ok ? "Completed" : "Failed", !ok && data.error ? `${data.error} (${ms})` : ms);
+const out = $("#outputPre");
+out.textContent = data.output === undefined ? "// (no output)"
+: typeof data.output === "string" ? data.output : JSON.stringify(data.output, null, 2);
+out.classList.remove("empty");
+if (!ok) toast("Run failed — see Console", true);
+} catch (err) {
+clearInterval(tickTimer);
+nodeStatus = {};
+setRunStatus("Error", "request failed");
+addLog("error", "Run failed", err.message);
+toast("Run failed: " + err.message, true);
+} finally {
+clearInterval(tickTimer);
+running = false;
+btn.disabled = false;
+btn.innerHTML = '<svg width="12" height="12" viewBox="0 0 24 24" fill="currentColor"><polygon points="6 3 20 12 6 21 6 3"/></svg> Run';
+renderNodes(); renderEdges();
+}
+}
+$("#runBtn").onclick = runWorkflow;
+/* ---------- Templates, Save, Import / Export ---------- */
+const BUILTIN_TEMPLATES = [
+{ name: "Lead enrichment", workflow: sampleWorkflow() },
+{ name: "Data cleanup", workflow: { name: "Data cleanup", nodes: [
+{ id: "a", type: "webhook", name: "Input", x: 60, y: 170, params: { payload: [{ name: "Asha", score: 90 }, { name: "Ravi", score: 40 }, { name: "Meena", score: 95 }] } },
+{ id: "b", type: "filter", name: "Score >= 50", x: 340, y: 170, params: { field: "score", operator: ">=", value: 50 } },
+{ id: "c", type: "sort", name: "Sort desc", x: 620, y: 170, params: { field: "score", descending: true } },
+{ id: "d", type: "limit", name: "Top 1", x: 900, y: 170, params: { count: 1 } }
+], edges: [ { id: "e1", from: "a", to: "b" }, { id: "e2", from: "b", to: "c" }, { id: "e3", from: "c", to: "d" } ] } }
+];
+let templates = BUILTIN_TEMPLATES.slice();
+function fillTemplateSelect() {
+const sel = $("#templateSelect");
+if (sel) {
+sel.innerHTML = `<option value="">Templates…</option>` +
+templates.map((t, i) => `<option value="${i}">${esc(t.name || "Template " + (i + 1))}</option>`).join("");
+}
+renderHomeTemplates();
+}
+async function loadTemplates() {
+fillTemplateSelect();
+try {
+const res = await fetch("/api/templates", { headers: authHeaders({ Accept: "application/json" }) });
+if (!res.ok) return;
+const data = await res.json();
+const list = Array.isArray(data) ? data : Array.isArray(data.templates) ? data.templates : null;
+if (list && list.length) {
+templates = list.map(t => ({ name: t.name || t.title || "Untitled", workflow: t.workflow || t }));
+fillTemplateSelect();
+}
+} catch (e) {}
+}
+if ($("#templateSelect")) {
+$("#templateSelect").addEventListener("change", ev => {
+if (ev.target.value === "") return;
+const t = templates[+ev.target.value];
+ev.target.value = "";
+if (t && loadWorkflow(JSON.parse(JSON.stringify(t.workflow)), "Template")) toast(`Loaded: ${t.name}`);
+});
+}
+async function saveWorkflowServer() {
+const wf = workflowJSON();
+const slug = (wf.name || "workflow").toLowerCase().replace(/[^a-z0-9_-]+/g, "-").replace(/^-|-$/g, "") || "workflow";
+try {
+let res = await fetch("/api/workflows/" + encodeURIComponent(slug), {
+method: "POST",
+headers: authHeaders({ "Content-Type": "application/json" }),
+body: JSON.stringify(wf)
+});
+if (res.status === 401 && promptForToken()) {
+res = await fetch("/api/workflows/" + encodeURIComponent(slug), {
+method: "POST",
+headers: authHeaders({ "Content-Type": "application/json" }),
+body: JSON.stringify(wf)
+});
+}
+if (!res.ok) throw new Error("HTTP " + res.status);
+markDirty("Saved", true);
+toast(`Saved "${slug}"`);
+loadSavedWorkflows();
+} catch (err) {
+saveLocalDraft();
+toast("Saved locally (server: " + err.message + ")", true);
+}
+}
+/* ---------- Workspace Navigation, Home & Folders, Settings ---------- */
+let appView = "home"; // "home" | "editor" | "settings"
+const BF_LAYOUT_KEY = "bloodflow_home_layout_v1";
+let homeState = {
+items: [],
+folders: [],
+executions: [],
+activeFolder: "__all__",
+search: "",
+sort: "name",
+layout: (() => { try { return localStorage.getItem(BF_LAYOUT_KEY) === "grid" ? "grid" : "list"; } catch (e) { return "list"; } })()
+};
+let settingsState = {
+allowPrivateNet: false,
+defaultTimeoutMs: 30000,
+hostLabel: "Local Edge Node",
+webhookBaseUrl: "http://127.0.0.1:5678",
+env: [],
+system: {}
+};
+function setAppView(v) {
+appView = (v === "editor" || v === "settings") ? v : "home";
+$("#app").dataset.view = appView;
+document.querySelectorAll(".nav-pill").forEach(b => b.classList.toggle("active", b.dataset.view === appView));
+if (appView === "editor") {
+requestAnimationFrame(() => { renderAll(); fitView(); });
+} else if (appView === "home") {
+loadSavedWorkflows();
+} else if (appView === "settings") {
+loadSettings();
+}
+}
+document.querySelectorAll(".nav-pill").forEach(b => b.onclick = () => setAppView(b.dataset.view));
+$("#brandHomeBtn").onclick = () => setAppView("home");
+function syncEditorFolderSelect() {
+const sel = $("#wfFolderSel");
+if (!sel) return;
+const allFolders = Array.from(new Set([...(homeState.folders || []), ...(state.folder ? [state.folder] : [])])).sort();
+sel.innerHTML = `<option value="">Unfiled</option>` +
+allFolders.map(f => `<option value="${esc(f)}"${f === state.folder ? " selected" : ""}>${esc(f)}</option>`).join("");
+sel.value = state.folder || "";
+}
+$("#wfFolderSel").addEventListener("change", ev => {
+state.folder = ev.target.value || "";
+markDirty();
+});
+function renderHomeTemplates() {
+const el = $("#homeTemplatesNav");
+if (!el) return;
+el.innerHTML = templates.slice(0, 6).map((t, i) => `
+<div class="tpl-mini" data-hometpl="${i}" title="Start from template"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="color:var(--text-3);flex-shrink:0"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg><span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(t.name)}</span></div>`).join("");
+el.querySelectorAll("[data-hometpl]").forEach(row => row.onclick = () => {
+const t = templates[+row.dataset.hometpl];
+if (!t) return;
+const clone = JSON.parse(JSON.stringify(t.workflow));
+if (homeState.activeFolder !== "__all__" && homeState.activeFolder !== "__unfiled__") {
+clone.folder = homeState.activeFolder;
+}
+if (loadWorkflow(clone, "Template")) {
+setAppView("editor");
+toast(`Loaded template: ${t.name}`);
+}
+});
+}
+async function saveFoldersToServer(folders) {
+const unique = Array.from(new Set(folders.map(f => String(f || "").trim()).filter(Boolean))).sort();
+try {
+const res = await fetch("/api/folders", {
+method: "POST",
+headers: authHeaders({ "Content-Type": "application/json" }),
+body: JSON.stringify({ folders: unique })
+});
+if (res.status === 401 && promptForToken()) return saveFoldersToServer(unique);
+if (!res.ok) throw new Error("HTTP " + res.status);
+homeState.folders = unique;
+syncEditorFolderSelect();
+renderHome();
+} catch (e) {
+toast("Failed to save folders: " + e.message, true);
+}
+}
+async function openSavedFlow(slug) {
+try {
+const r = await fetch("/api/workflows/" + encodeURIComponent(slug), { headers: authHeaders({ Accept: "application/json" }) });
+if (r.status === 401 && promptForToken()) return openSavedFlow(slug);
+if (!r.ok) throw new Error("HTTP " + r.status);
+const wf = await r.json();
+if (loadWorkflow(wf, "Loaded (" + slug + ")")) {
+setAppView("editor");
+toast(`Opened "${slug}"`);
+}
+} catch (e) { toast("Failed to open: " + e.message, true); }
+}
+async function deleteSavedFlow(slug) {
+if (!window.confirm(`Delete saved workflow "${slug}"?`)) return;
+try {
+const r = await fetch("/api/workflows/" + encodeURIComponent(slug), { method: "DELETE", headers: authHeaders() });
+if (r.status === 401 && promptForToken()) return deleteSavedFlow(slug);
+if (!r.ok) throw new Error("HTTP " + r.status);
+toast(`Deleted "${slug}"`);
+loadSavedWorkflows();
+} catch (e) { toast("Delete failed: " + e.message, true); }
+}
+async function moveFlowToFolder(slug, folder) {
+try {
+const r = await fetch("/api/workflows/" + encodeURIComponent(slug), { headers: authHeaders({ Accept: "application/json" }) });
+if (!r.ok) throw new Error("HTTP " + r.status);
+const wf = await r.json();
+if (folder) wf.folder = folder; else delete wf.folder;
+const w = await fetch("/api/workflows/" + encodeURIComponent(slug), {
+method: "POST",
+headers: authHeaders({ "Content-Type": "application/json" }),
+body: JSON.stringify(wf)
+});
+if (!w.ok) throw new Error("HTTP " + w.status);
+toast(folder ? `Moved "${slug}" to ${folder}` : `Removed "${slug}" from folder`);
+loadSavedWorkflows();
+} catch (e) { toast("Move failed: " + e.message, true); }
+}
+async function duplicateSavedFlow(slug) {
+try {
+const r = await fetch("/api/workflows/" + encodeURIComponent(slug), { headers: authHeaders({ Accept: "application/json" }) });
+if (!r.ok) throw new Error("HTTP " + r.status);
+const wf = await r.json();
+const copySlug = slug + "-copy";
+wf.name = (wf.name || slug) + " (Copy)";
+const w = await fetch("/api/workflows/" + encodeURIComponent(copySlug), {
+method: "POST",
+headers: authHeaders({ "Content-Type": "application/json" }),
+body: JSON.stringify(wf)
+});
+if (!w.ok) throw new Error("HTTP " + w.status);
+toast(`Duplicated as "${copySlug}"`);
+loadSavedWorkflows();
+} catch (e) { toast("Duplicate failed: " + e.message, true); }
+}
+async function runSavedFlowFromHome(slug, btnEl) {
+if (btnEl) { btnEl.disabled = true; btnEl.textContent = "…"; }
+const t0 = performance.now();
+try {
+const r = await fetch("/api/workflows/" + encodeURIComponent(slug), { headers: authHeaders({ Accept: "application/json" }) });
+if (!r.ok) throw new Error("HTTP " + r.status);
+const wf = await r.json();
+const rr = await fetch("/api/run", {
+method: "POST",
+headers: authHeaders({ "Content-Type": "application/json" }),
+body: JSON.stringify(wf)
+});
+const res = await rr.json();
+const ms = Math.round(performance.now() - t0);
+if (res.status === "success") {
+toast(`✓ "${slug}" succeeded in ${ms} ms`);
+} else {
+toast(`✗ "${slug}" failed: ${res.error || "error"}`, true);
+}
+loadSavedWorkflows();
+} catch (e) {
+toast("Run failed: " + e.message, true);
+} finally {
+if (btnEl) { btnEl.disabled = false; btnEl.textContent = "Run"; }
+}
+}
+function lastRunForFlow(item) {
+const execs = homeState.executions || [];
+for (let i = execs.length - 1; i >= 0; i--) {
+const ex = execs[i];
+const wn = ex.workflow || ex.name || "";
+if (wn === item.name || wn === item.slug) return ex;
+}
+return null;
+}
+function renderHome() {
+const items = homeState.items || [];
+const inferred = items.map(x => x.folder).filter(Boolean);
+const allFolders = Array.from(new Set([...(homeState.folders || []), ...inferred])).sort();
+// Left folder navigation
+const unfiledCount = items.filter(x => !x.folder).length;
+const folderSvg = '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg>';
+const gridSvg = '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="7" height="7"/><rect x="14" y="3" width="7" height="7"/><rect x="14" y="14" width="7" height="7"/><rect x="3" y="14" width="7" height="7"/></svg>';
+const inboxSvg = '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="22 12 16 12 14 15 10 15 8 12 2 12"/><path d="M5.45 5.11 2 12v6a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-6l-3.45-6.89A2 2 0 0 0 16.76 4H7.24a2 2 0 0 0-1.79 1.11z"/></svg>';
+$("#folderNav").innerHTML = `
+<div class="folder-item${homeState.activeFolder === "__all__" ? " active" : ""}" data-folder="__all__">
+${gridSvg}<span class="fname">All Flows</span><span class="fcount">${items.length}</span></div><div class="folder-item${homeState.activeFolder === "__unfiled__" ? " active" : ""}" data-folder="__unfiled__">
+${inboxSvg}<span class="fname">Unfiled</span><span class="fcount">${unfiledCount}</span></div>`;
+$("#customFoldersNav").innerHTML = allFolders.length
+? allFolders.map(f => {
+const cnt = items.filter(x => x.folder === f).length;
+return `<div class="folder-item${homeState.activeFolder === f ? " active" : ""}" data-folder="${esc(f)}">
+${folderSvg}
+<span class="fname" title="${esc(f)}">${esc(f)}</span><span class="fcount has-actions">${cnt}</span><span class="factions"><button class="fmini-btn" data-renfolder="${esc(f)}" title="Rename folder">✎</button><button class="fmini-btn del" data-delfolder="${esc(f)}" title="Delete folder">✕</button></span></div>`;
+}).join("")
+: `<div style="padding:6px 9px;font-size:11.5px;color:var(--text-3)">No folders yet. Create one below to group automations.</div>`;
+document.querySelectorAll("#folderNav .folder-item, #customFoldersNav .folder-item").forEach(el => {
+el.onclick = ev => {
+if (ev.target.closest("[data-renfolder],[data-delfolder]")) return;
+homeState.activeFolder = el.dataset.folder;
+renderHome();
+};
+});
+document.querySelectorAll("[data-renfolder]").forEach(b => b.onclick = async ev => {
+ev.stopPropagation();
+const oldName = b.dataset.renfolder;
+const next = window.prompt(`Rename folder "${oldName}" to:`, oldName);
+if (!next || !next.trim() || next.trim() === oldName) return;
+const clean = next.trim();
+const affected = items.filter(x => x.folder === oldName);
+for (const it of affected) await moveFlowToFolder(it.slug, clean);
+const nextList = allFolders.map(x => x === oldName ? clean : x);
+if (homeState.activeFolder === oldName) homeState.activeFolder = clean;
+await saveFoldersToServer(nextList);
+});
+document.querySelectorAll("[data-delfolder]").forEach(b => b.onclick = async ev => {
+ev.stopPropagation();
+const fname = b.dataset.delfolder;
+if (!window.confirm(`Delete folder "${fname}"? Flows inside will become Unfiled.`)) return;
+const affected = items.filter(x => x.folder === fname);
+for (const it of affected) await moveFlowToFolder(it.slug, "");
+const nextList = allFolders.filter(x => x !== fname);
+if (homeState.activeFolder === fname) homeState.activeFolder = "__all__";
+await saveFoldersToServer(nextList);
+});
+// Header title & KPI strip
+const titleMap = { "__all__": "All Flows", "__unfiled__": "Unfiled Flows" };
+$("#homeFolderTitle").textContent = titleMap[homeState.activeFolder] || homeState.activeFolder;
+const recentRuns = homeState.executions || [];
+const okRuns = recentRuns.filter(r => normStatus(r.status) === "success").length;
+$("#homeKpis").innerHTML = `
+<div class="kpi-chip"><span class="kpi-dot"></span><b>${items.length}</b> saved flows</div><div class="kpi-chip"><span class="kpi-dot info"></span><b>${allFolders.length}</b> folders</div><div class="kpi-chip"><span class="kpi-dot ok"></span><b>${okRuns}/${recentRuns.length}</b> recent runs passed</div>`;
+// Filter & sort flows
+const q = (homeState.search || "").trim().toLowerCase();
+let list = items.filter(it => {
+if (homeState.activeFolder === "__unfiled__" && it.folder) return false;
+if (homeState.activeFolder !== "__all__" && homeState.activeFolder !== "__unfiled__" && it.folder !== homeState.activeFolder) return false;
+if (!q) return true;
+return (it.name || "").toLowerCase().includes(q) ||
+(it.slug || "").toLowerCase().includes(q) ||
+(it.folder || "").toLowerCase().includes(q) ||
+(it.description || "").toLowerCase().includes(q) ||
+(it.types || []).some(t => t.toLowerCase().includes(q));
+});
+if (homeState.sort === "nodes") list.sort((a, b) => (b.nodeCount || 0) - (a.nodeCount || 0));
+else list.sort((a, b) => (a.name || a.slug).localeCompare(b.name || b.slug));
+$("#homeFolderSub").textContent = `${list.length} workflow${list.length === 1 ? "" : "s"}`;
+document.querySelectorAll("#homeLayoutSwitch button").forEach(x => x.classList.toggle("active", x.dataset.layout === homeState.layout));
+const grid = $("#flowGrid");
+grid.classList.toggle("list-mode", homeState.layout === "list");
+if (!list.length) {
+grid.innerHTML = `<div class="home-empty"><h3>No workflows here yet</h3><p>${q ? "No workflows match your search query." : "Create a new workflow, pick a template from the left, or import a JSON file."}</p><button class="btn primary" id="emptyNewFlowBtn">+ Create New Flow</button></div>`;
+const nb = $("#emptyNewFlowBtn");
+if (nb) nb.onclick = startNewBlankFlow;
+return;
+}
+const moreSvg = '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="12" cy="5" r="1.4"/><circle cx="12" cy="12" r="1.4"/><circle cx="12" cy="19" r="1.4"/></svg>';
+if (homeState.layout === "list") {
+grid.innerHTML = list.map(it => {
+const leadType = (it.types && it.types[0]) || "set";
+const lr = lastRunForFlow(it);
+const lrSt = lr ? normStatus(lr.status) : "";
+const stLabel = lr ? (lrSt === "success" ? "Passed" : "Failed") : "Idle";
+const showFolder = homeState.activeFolder === "__all__" && it.folder;
+return `<div class="flow-row" data-openflow="${esc(it.slug)}"><div class="flow-ico">${svgIcon(leadType, 14)}</div><div class="flow-row-main"><div class="flow-card-title" title="${esc(it.name || it.slug)}">${esc(it.name || it.slug)}</div><div class="flow-card-desc">${esc(it.description || it.slug)}</div></div><div class="flow-row-meta">
+${showFolder ? `<span class="flow-folder-tag">${esc(it.folder)}</span>` : ""}
+<span>${it.nodeCount || 0} nodes</span><span class="status-pill ${esc(lrSt)}"><i></i>${stLabel}</span></div><div class="flow-row-actions" onclick="event.stopPropagation()"><button class="btn sm" data-runflow="${esc(it.slug)}" title="Run workflow">Run</button><button class="more-btn" data-menuflow="${esc(it.slug)}" title="More actions" aria-label="More actions">${moreSvg}</button></div></div>`;
+}).join("");
+} else {
+grid.innerHTML = list.map(it => {
+const leadType = (it.types && it.types[0]) || "set";
+const lr = lastRunForFlow(it);
+const lrSt = lr ? normStatus(lr.status) : "";
+const stLabel = lr ? (lrSt === "success" ? "Passed" : "Failed") : "Idle";
+return `<article class="flow-card" data-openflow="${esc(it.slug)}"><div class="flow-card-head"><div class="flow-ico">${svgIcon(leadType, 14)}</div><div style="flex:1;min-inline-size:0"><div class="flow-card-title" title="${esc(it.name || it.slug)}">${esc(it.name || it.slug)}</div></div><button class="more-btn" data-menuflow="${esc(it.slug)}" onclick="event.stopPropagation()" title="More actions" aria-label="More actions">${moreSvg}</button></div><div class="flow-card-desc" title="${esc(it.description || "")}">${esc(it.description || (it.nodeCount || 0) + " nodes · " + it.slug)}</div><div class="flow-card-foot" onclick="event.stopPropagation()"><span class="status-pill ${esc(lrSt)}"><i></i>${stLabel}</span><span>·</span><span>${it.nodeCount || 0} nodes</span>
+${it.folder && homeState.activeFolder === "__all__" ? `<span class="flow-folder-tag" style="margin-inline-start:2px">${esc(it.folder)}</span>` : ""}
+<div class="spacer"></div><button class="btn sm" data-runflow="${esc(it.slug)}" title="Run workflow">Run</button></div></article>`;
+}).join("");
+}
+grid.querySelectorAll("[data-openflow]").forEach(card => card.onclick = () => openSavedFlow(card.dataset.openflow));
+grid.querySelectorAll("[data-runflow]").forEach(b => b.onclick = () => runSavedFlowFromHome(b.dataset.runflow, b));
+grid.querySelectorAll("[data-menuflow]").forEach(b => b.onclick = ev => {
+ev.stopPropagation();
+openFlowMenu(b.dataset.menuflow, b, allFolders);
+});
+}
+let menuOpenSlug = null;
+function closeFlowMenu() {
+const m = $("#flowMenu");
+if (m) m.classList.remove("show");
+document.querySelectorAll(".more-btn.open").forEach(b => b.classList.remove("open"));
+menuOpenSlug = null;
+}
+document.addEventListener("click", ev => {
+if (!ev.target.closest("#flowMenu,[data-menuflow]")) closeFlowMenu();
+});
+document.addEventListener("keydown", ev => { if (ev.key === "Escape") closeFlowMenu(); });
+$(".home-body").addEventListener("scroll", closeFlowMenu, { passive: true });
+async function editFlowMeta(slug) {
+try {
+const r = await fetch("/api/workflows/" + encodeURIComponent(slug), { headers: authHeaders({ Accept: "application/json" }) });
+if (!r.ok) throw new Error("HTTP " + r.status);
+const wf = await r.json();
+const nextName = window.prompt("Workflow title:", wf.name || slug);
+if (nextName == null) return;
+const nextDesc = window.prompt("Short description (optional):", wf.description || "");
+if (nextDesc == null) return;
+wf.name = nextName.trim() || wf.name || slug;
+if (nextDesc.trim()) wf.description = nextDesc.trim(); else delete wf.description;
+const w = await fetch("/api/workflows/" + encodeURIComponent(slug), {
+method: "POST",
+headers: authHeaders({ "Content-Type": "application/json" }),
+body: JSON.stringify(wf)
+});
+if (!w.ok) throw new Error("HTTP " + w.status);
+toast("Updated workflow details");
+loadSavedWorkflows();
+} catch (e) { toast("Update failed: " + e.message, true); }
+}
+async function exportSavedFlow(slug) {
+try {
+const r = await fetch("/api/workflows/" + encodeURIComponent(slug), { headers: authHeaders({ Accept: "application/json" }) });
+if (!r.ok) throw new Error("HTTP " + r.status);
+const wf = await r.json();
+const blob = new Blob([JSON.stringify(wf, null, 2)], { type: "application/json" });
+const a = document.createElement("a");
+a.href = URL.createObjectURL(blob);
+a.download = slug + ".bloodflow.json";
+a.click();
+setTimeout(() => URL.revokeObjectURL(a.href), 2000);
+toast(`Exported "${slug}"`);
+} catch (e) { toast("Export failed: " + e.message, true); }
+}
+function openFlowMenu(slug, btnEl, allFolders) {
+const m = $("#flowMenu");
+if (menuOpenSlug === slug && m.classList.contains("show")) { closeFlowMenu(); return; }
+closeFlowMenu();
+const it = (homeState.items || []).find(x => x.slug === slug);
+if (!it) return;
+menuOpenSlug = slug;
+btnEl.classList.add("open");
+const folderTargets = ["", ...allFolders];
+m.innerHTML = `
+<button class="fmenu-item" data-act="open"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 20h9"/><path d="M16.5 3.5a2.12 2.12 0 0 1 3 3L7 19l-4 1 1-4Z"/></svg>
+Open in Editor
+</button><button class="fmenu-item" data-act="run"><svg width="13" height="13" viewBox="0 0 24 24" fill="currentColor"><polygon points="6 3 20 12 6 21 6 3"/></svg>
+Run now
+</button><button class="fmenu-item" data-act="meta"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M17 3a2.85 2.83 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5Z"/></svg>
+Rename / Description
+</button><button class="fmenu-item" data-act="dup"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
+Duplicate
+</button><button class="fmenu-item" data-act="export"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
+Export JSON
+</button><div class="fmenu-sep"></div><div class="fmenu-label">Move to folder</div>
+${folderTargets.map(f => {
+const cur = (it.folder || "") === f;
+return `<button class="fmenu-item" data-moveto="${esc(f)}"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg><span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(f || "Unfiled")}</span>
+${cur ? '<span class="fmenu-check">✓</span>' : ""}
+</button>`;
+}).join("")}
+<div class="fmenu-sep"></div><button class="fmenu-item danger" data-act="delete"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="3 6 5 6 21 6"/><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/><path d="M10 11v6M14 11v6"/></svg>
+Delete
+</button>`;
+m.classList.add("show");
+const rect = btnEl.getBoundingClientRect();
+const mw = m.offsetWidth || 210, mh = m.offsetHeight || 280;
+const left = Math.max(8, Math.min(window.innerWidth - mw - 8, rect.right - mw));
+const top = (rect.bottom + mh + 8 > window.innerHeight) ? Math.max(8, rect.top - mh - 4) : (rect.bottom + 4);
+m.style.left = left + "px";
+m.style.top = top + "px";
+m.querySelectorAll("[data-act]").forEach(item => item.onclick = () => {
+const act = item.dataset.act;
+closeFlowMenu();
+if (act === "open") openSavedFlow(slug);
+else if (act === "run") runSavedFlowFromHome(slug);
+else if (act === "meta") editFlowMeta(slug);
+else if (act === "dup") duplicateSavedFlow(slug);
+else if (act === "export") exportSavedFlow(slug);
+else if (act === "delete") deleteSavedFlow(slug);
+});
+m.querySelectorAll("[data-moveto]").forEach(item => item.onclick = () => {
+const dest = item.dataset.moveto;
+closeFlowMenu();
+moveFlowToFolder(slug, dest);
+});
+}
+function startNewBlankFlow() {
+const folder = (homeState.activeFolder !== "__all__" && homeState.activeFolder !== "__unfiled__") ? homeState.activeFolder : "";
+state = { name: "New automation", folder, description: "", nodes: [], edges: [], vars: {} };
+$("#wfName").value = state.name;
+selected = null; pending = null; nodeStatus = {};
+syncEditorFolderSelect();
+setAppView("editor");
+setPaletteOpen(true);
+renderAll();
+markDirty("New", false);
+toast("Created new workflow");
+}
+$("#addFolderBtn").onclick = () => {
+const inp = $("#newFolderInput");
+const name = inp.value.trim();
+if (!name) return;
+if (name.includes("/") || name.includes("\\")) { toast("Folder name cannot contain slashes.", true); return; }
+inp.value = "";
+saveFoldersToServer([...(homeState.folders || []), name]);
+};
+$("#newFolderInput").addEventListener("keydown", ev => { if (ev.key === "Enter") $("#addFolderBtn").click(); });
+$("#homeSearchInput").addEventListener("input", ev => { homeState.search = ev.target.value; renderHome(); });
+$("#homeSortSel").addEventListener("change", ev => { homeState.sort = ev.target.value; renderHome(); });
+document.querySelectorAll("#homeLayoutSwitch button").forEach(b => b.onclick = () => {
+homeState.layout = b.dataset.layout;
+try { localStorage.setItem(BF_LAYOUT_KEY, homeState.layout); } catch (e) {}
+document.querySelectorAll("#homeLayoutSwitch button").forEach(x => x.classList.toggle("active", x.dataset.layout === homeState.layout));
+renderHome();
+});
+$("#homeNewFlowBtn").onclick = startNewBlankFlow;
+$("#homeImportBtn").onclick = () => $("#importFile").click();
+/* ---------- Settings View ---------- */
+document.querySelectorAll(".stab").forEach(btn => btn.onclick = () => {
+const t = btn.dataset.stab;
+document.querySelectorAll(".stab").forEach(b => {
+const on = b.dataset.stab === t;
+b.classList.toggle("active", on);
+b.setAttribute("aria-selected", on ? "true" : "false");
+});
+$("#stabEnv").style.display = t === "env" ? "" : "none";
+$("#stabRuntime").style.display = t === "runtime" ? "" : "none";
+$("#stabSystem").style.display = t === "system" ? "" : "none";
+});
+function renderSettings() {
+const tbody = $("#envTableBody");
+const envList = settingsState.env || [];
+if (!envList.length) {
+tbody.innerHTML = `<tr><td colspan="5" style="text-align:center;color:var(--text-3);padding:20px">No environment variables configured yet. Add one above (e.g. <code>API_BASE</code> = <code>https://api.example.com</code>).</td></tr>`;
+} else {
+tbody.innerHTML = envList.map((e, idx) => `
+<tr><td class="env-key">${esc(e.key)}</td><td class="env-val">${esc(e.value || "")}</td><td><span class="perm ${e.secret ? "exec" : "none"}">${e.secret ? "secret" : "config"}</span></td><td><button class="env-usage" data-copyenv="\${env.${esc(e.key)}}" title="Click to copy">\${env.${esc(e.key)}}</button></td><td style="text-align:right"><button class="btn sm ghost" data-editenv="${idx}">Edit</button><button class="btn sm danger" data-delenv="${idx}">✕</button></td></tr>`).join("");
+tbody.querySelectorAll("[data-copyenv]").forEach(b => b.onclick = () => {
+navigator.clipboard?.writeText(b.dataset.copyenv).then(() => toast("Copied " + b.dataset.copyenv));
+});
+tbody.querySelectorAll("[data-editenv]").forEach(b => b.onclick = () => {
+const e = settingsState.env[+b.dataset.editenv];
+if (!e) return;
+$("#envKeyIn").value = e.key;
+$("#envValIn").value = e.secret ? "" : (e.value || "");
+$("#envValIn").placeholder = e.secret ? "Enter new secret value…" : "Value";
+$("#envSecIn").checked = !!e.secret;
+$("#envValIn").focus();
+});
+tbody.querySelectorAll("[data-delenv]").forEach(b => b.onclick = () => {
+settingsState.env.splice(+b.dataset.delenv, 1);
+renderSettings();
+saveSettings();
+});
+}
+$("#setAllowPriv").checked = !!settingsState.allowPrivateNet;
+$("#setHostLabel").value = settingsState.hostLabel || "Local Edge Node";
+$("#setWebhookBase").value = settingsState.webhookBaseUrl || "http://127.0.0.1:5678";
+$("#setTimeoutMs").value = settingsState.defaultTimeoutMs || 30000;
+const sys = settingsState.system || {};
+$("#sysHealthGrid").innerHTML = `
+<div class="sys-stat"><div class="sk">BloodFlow Engine</div><div class="sv ok">v${esc(sys.version || "0.4.0")}</div></div><div class="sys-stat"><div class="sk">BloodFrame Binary</div><div class="sv ${sys.bloodframeReady ? "ok" : "warn"}">${sys.bloodframeReady ? "✓ Ready (native)" : "Not found"}</div></div><div class="sys-stat"><div class="sk">BloodSheet Binary</div><div class="sv ${sys.bloodsheetReady ? "ok" : "warn"}">${sys.bloodsheetReady ? "✓ Ready (native)" : "Not found"}</div></div><div class="sys-stat"><div class="sk">API Auth</div><div class="sv ${sys.authRequired ? "ok" : "warn"}">${sys.authRequired ? "✓ Bearer Token" : "No-auth mode"}</div></div><div class="sys-stat"><div class="sk">Shell Exec Lock</div><div class="sv ${sys.allowExec ? "warn" : "ok"}">${sys.allowExec ? "Enabled (env)" : "✓ Locked OFF"}</div></div><div class="sys-stat"><div class="sk">Data Directory</div><div class="sv">${esc(sys.dataDir || "data")}</div></div>`;
+const base = (settingsState.webhookBaseUrl || "http://127.0.0.1:5678").replace(/\/+$/, "");
+$("#agentCurlSnippet").textContent =
+`# 1. Trigger any saved workflow in one call (cron, Siri Shortcuts, CLI):
+curl -s -X POST "${base}/api/workflows/<slug>/run" \\
+-H "Authorization: Bearer <TOKEN>" \\
+-H "Content-Type: application/json" \\
+-d '{}'
+# 2. Connect Muse / Claude / OpenCode via built-in MCP HTTP endpoint:
+#    URL:    ${base}/mcp
+#    Header: Authorization: Bearer <TOKEN>
+#    Tools:  list_workflows, run_workflow(slug, input), get_recent_runs
+curl -s -X POST "${base}/mcp" \\
+-H "Authorization: Bearer <TOKEN>" \\
+-H "Content-Type: application/json" \\
+-d '{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}'`;
+}
+async function loadSettings() {
+try {
+const res = await fetch("/api/settings", { headers: authHeaders({ Accept: "application/json" }) });
+if (res.status === 401 && promptForToken()) return loadSettings();
+if (!res.ok) return;
+const data = await res.json();
+settingsState = {
+allowPrivateNet: !!data.allowPrivateNet,
+defaultTimeoutMs: +data.defaultTimeoutMs || 30000,
+hostLabel: data.hostLabel || "Local Edge Node",
+webhookBaseUrl: data.webhookBaseUrl || "http://127.0.0.1:5678",
+env: (Array.isArray(data.env) ? data.env : []).map(e => ({
+key: e.key, value: e.value, secret: !!e.secret, keepSecret: !!e.secret
+})),
+system: data.system || {}
+};
+renderSettings();
+} catch (e) {}
+}
+async function saveSettings() {
+const payload = {
+allowPrivateNet: $("#setAllowPriv").checked,
+defaultTimeoutMs: Math.max(1000, Math.min(300000, +$("#setTimeoutMs").value || 30000)),
+hostLabel: $("#setHostLabel").value.trim() || "Local Edge Node",
+webhookBaseUrl: $("#setWebhookBase").value.trim() || "http://127.0.0.1:5678",
+env: (settingsState.env || []).map(e => ({
+key: e.key,
+value: e.keepSecret ? "__KEEP__" : (e.value || ""),
+secret: !!e.secret,
+keepSecret: !!e.keepSecret
+}))
+};
+try {
+const res = await fetch("/api/settings", {
+method: "POST",
+headers: authHeaders({ "Content-Type": "application/json" }),
+body: JSON.stringify(payload)
+});
+if (res.status === 401 && promptForToken()) return saveSettings();
+const data = await res.json();
+if (!res.ok) throw new Error(data.error || ("HTTP " + res.status));
+settingsState = {
+allowPrivateNet: !!data.allowPrivateNet,
+defaultTimeoutMs: +data.defaultTimeoutMs || 30000,
+hostLabel: data.hostLabel || "Local Edge Node",
+webhookBaseUrl: data.webhookBaseUrl || "http://127.0.0.1:5678",
+env: (Array.isArray(data.env) ? data.env : []).map(e => ({
+key: e.key, value: e.value, secret: !!e.secret, keepSecret: !!e.secret
+})),
+system: data.system || {}
+};
+renderSettings();
+toast("Settings saved to data/settings.json");
+} catch (e) {
+toast("Save failed: " + e.message, true);
+}
+}
+$("#envKeyIn").addEventListener("input", ev => {
+const k = ev.target.value.toUpperCase();
+if (/(KEY|TOKEN|SECRET|PASS|AUTH|CRED)/.test(k)) $("#envSecIn").checked = true;
+});
+$("#envAddBtn").onclick = () => {
+const key = $("#envKeyIn").value.trim();
+const value = $("#envValIn").value;
+const secret = $("#envSecIn").checked;
+if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(key)) {
+toast("Key must start with a letter/_ and use only letters, digits, _", true);
+return;
+}
+const idx = settingsState.env.findIndex(e => e.key === key);
+const entry = { key, value, secret, keepSecret: false };
+if (idx >= 0) settingsState.env[idx] = entry; else settingsState.env.push(entry);
+$("#envKeyIn").value = ""; $("#envValIn").value = ""; $("#envValIn").placeholder = "Value"; $("#envSecIn").checked = false;
+renderSettings();
+saveSettings();
+};
+$("#saveSettingsBtn").onclick = saveSettings;
+/* ---------- Saved Workflows Browser & Execution History ---------- */
+async function loadSavedWorkflows() {
+try {
+const [wfRes, exRes] = await Promise.all([
+fetch("/api/workflows", { headers: authHeaders({ Accept: "application/json" }) }),
+fetch("/api/executions", { headers: authHeaders({ Accept: "application/json" }) }).catch(() => null)
+]);
+if (!wfRes.ok) return;
+const data = await wfRes.json();
+const names = Array.isArray(data) ? data : Array.isArray(data.workflows) ? data.workflows : [];
+const items = Array.isArray(data.items)
+? data.items
+: names.map(n => ({ slug: n, name: n, folder: "", description: "", nodeCount: 0, edgeCount: 0, permissions: [], types: [] }));
+homeState.items = items;
+if (Array.isArray(data.folders)) homeState.folders = data.folders;
+if (exRes && exRes.ok) {
+const exData = await exRes.json();
+homeState.executions = Array.isArray(exData.executions) ? exData.executions : [];
+}
+syncEditorFolderSelect();
+renderHome();
+const el = $("#savedList");
+if (!el) return;
+if (!names.length) {
+el.innerHTML = `<div style="color:var(--text-3);font-size:12px">No saved workflows on server yet.</div>`;
+return;
+}
+el.innerHTML = items.map(it => `
+<div class="perm-row"><span class="who" style="color:var(--text);font-weight:500" title="${esc(it.name || it.slug)}">${esc(it.name || it.slug)}${it.folder ? ` <span style="color:var(--text-3);font-weight:400">· ${esc(it.folder)}</span>` : ""}</span><button class="btn sm" data-openwf="${esc(it.slug)}" style="block-size:22px;padding:0 7px">Open</button><button class="btn sm danger" data-delwf="${esc(it.slug)}" style="block-size:22px;padding:0 6px" title="Delete">✕</button></div>`).join("");
+el.querySelectorAll("[data-openwf]").forEach(b => b.onclick = () => openSavedFlow(b.dataset.openwf));
+el.querySelectorAll("[data-delwf]").forEach(b => b.onclick = () => deleteSavedFlow(b.dataset.delwf));
+} catch (e) {}
+}
+async function loadExecHistory() {
+const el = $("#historyList");
+if (!el) return;
+el.innerHTML = `<div class="log-empty">Loading history…</div>`;
+try {
+const res = await fetch("/api/executions", { headers: authHeaders({ Accept: "application/json" }) });
+if (!res.ok) throw new Error("HTTP " + res.status);
+const data = await res.json();
+const list = Array.isArray(data) ? data : Array.isArray(data.executions) ? data.executions : [];
+if (!list.length) { el.innerHTML = `<div class="log-empty">No past runs recorded yet.</div>`; return; }
+el.innerHTML = list.slice().reverse().slice(0, 40).map(run => {
+const st = normStatus(run.status);
+const name = run.workflow || run.name || "workflow";
+const preview = run.output != null ? shortJSON(run.output) : (run.error || "");
+return `<div class="log-entry"><span class="tag ${esc(st)}">${esc(st)}</span><span class="msg"><b>${esc(name)}</b>${preview ? " — " + esc(preview) : ""}</span></div>`;
+}).join("");
+} catch (e) {
+el.innerHTML = `<div class="log-empty">History unavailable (${esc(e.message)})</div>`;
+}
+}
+$("#refreshSavedBtn").onclick = loadSavedWorkflows;
+document.querySelectorAll("#consoleMode button").forEach(btn => btn.onclick = () => {
+const mode = btn.dataset.cmode;
+document.querySelectorAll("#consoleMode button").forEach(b => b.classList.toggle("active", b.dataset.cmode === mode));
+$("#logList").style.display = mode === "live" ? "" : "none";
+$("#historyList").style.display = mode === "history" ? "" : "none";
+setLogOpen(true);
+if (mode === "history") loadExecHistory();
+});
+canvas.addEventListener("dblclick", ev => {
+if (ev.target !== canvas && ev.target !== world && ev.target !== edgesSvg && ev.target !== nodesEl) return;
+setPaletteOpen(true);
+$("#paletteSearch").focus();
+});
+$("#saveWfBtn").onclick = saveWorkflowServer;
+$("#tokenBtn").onclick = () => { if (promptForToken()) { loadTemplates(); loadSavedWorkflows(); toast("Token updated"); } };
+$("#exportBtn").onclick = () => {
+const wf = workflowJSON();
+const blob = new Blob([JSON.stringify(wf, null, 2)], { type: "application/json" });
+const a = document.createElement("a");
+a.href = URL.createObjectURL(blob);
+a.download = (wf.name.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "") || "workflow") + ".bloodflow.json";
+a.click();
+setTimeout(() => URL.revokeObjectURL(a.href), 2000);
+toast("Exported JSON");
+};
+$("#importBtn").onclick = () => $("#importFile").click();
+$("#importFile").addEventListener("change", ev => {
+const file = ev.target.files[0]; ev.target.value = "";
+if (!file) return;
+file.text().then(text => {
+let parsed;
+try { parsed = JSON.parse(text); } catch (e) { toast("Invalid JSON: " + e.message, true); return; }
+if (loadWorkflow(parsed, "Imported")) {
+setAppView("editor");
+toast(`Imported "${state.name}"`);
+}
+}).catch(err => toast("Import failed: " + err.message, true));
+});
+$("#paletteSearch").addEventListener("input", ev => renderPalette(ev.target.value));
+$("#wfName").addEventListener("input", () => markDirty());
+$("#sampleBtn").onclick = () => { loadWorkflow(sampleWorkflow(), "Sample"); toast("Sample loaded"); };
+$("#clearBtn").onclick = () => {
+if (state.nodes.length && !window.confirm("Clear all nodes and edges?")) return;
+state = { name: $("#wfName").value, nodes: [], edges: [], vars: {} };
+selected = null; nodeStatus = {}; markDirty(); renderAll();
+toast("Canvas cleared");
+};
+/* ---------- Boot ---------- */
+renderPalette();
+let restored = false;
+try {
+const d = localStorage.getItem(BF_DRAFT_KEY);
+if (d) restored = loadWorkflow(JSON.parse(d), "Draft");
+} catch (e) {}
+if (!restored) loadWorkflow(sampleWorkflow(), "Sample");
+loadTemplates();
+loadSavedWorkflows();
+loadSettings();
+setAppView(location.hash.includes("editor") ? "editor" : location.hash.includes("settings") ? "settings" : "home");
+</script></body></html>"##
+}
+
+pub fn templates_json() -> str {
+    r##"{"templates":[{"name":"AI summarize (BYOK)","workflow":{"name":"AI summarize (BYOK)","nodes":[{"id":"a","type":"webhook","name":"Webhook","x":80,"y":160,"params":{"payload":{"text":"Blood is a systems language from Anomaly."}}},{"id":"b","type":"ai","name":"Summarize","x":340,"y":160,"params":{"model":"gpt-4o-mini","prompt":"Summarize in one line: ${text}","credential":"OPENAI_API_KEY"}}],"edges":[{"from":"a","to":"b"}]}},{"name":"API to CSV","workflow":{"name":"API to CSV","nodes":[{"id":"a","type":"schedule","name":"Daily","x":80,"y":160,"params":{"cron":"0 9 * * *","payload":{"text":"name,score\nAsha,90\nRavi,70\nMeena,95"}}},{"id":"b","type":"transform","name":"CSV to JSON","x":300,"y":160,"params":{"mode":"csvToJson"}},{"id":"c","type":"filter","name":"Score > 75","x":520,"y":160,"params":{"field":"score","operator":">","value":75}},{"id":"d","type":"sort","name":"Sort desc","x":700,"y":160,"params":{"field":"score","descending":true}}],"edges":[{"from":"a","to":"b"},{"from":"b","to":"c"},{"from":"c","to":"d"}]}},{"name":"Data cleanup","workflow":{"name":"Data cleanup","nodes":[{"id":"a","type":"webhook","name":"Input","x":80,"y":160,"params":{"payload":[{"name":"Asha","score":90},{"name":"Ravi","score":40},{"name":"Meena","score":95}]}},{"id":"b","type":"filter","name":"Pass","x":300,"y":160,"params":{"field":"score","operator":">=","value":50}},{"id":"c","type":"limit","name":"Top 1","x":520,"y":160,"params":{"count":1}}],"edges":[{"from":"a","to":"b"},{"from":"b","to":"c"}]}},{"name":"HTTP health check","workflow":{"name":"HTTP health check","nodes":[{"id":"a","type":"schedule","name":"Every hour","x":80,"y":160,"params":{"cron":"0 * * * *"}},{"id":"b","type":"http","name":"GET example","x":320,"y":160,"params":{"method":"GET","url":"https://example.com"}},{"id":"c","type":"set","name":"Report","x":560,"y":160,"params":{"fields":{"checked":true}}}],"edges":[{"from":"a","to":"b"},{"from":"b","to":"c"}]}},{"name":"Lead enrichment","workflow":{"name":"Lead enrichment","nodes":[{"id":"a","type":"webhook","name":"Webhook","x":80,"y":160,"params":{"payload":{"name":"Asha","score":82}}},{"id":"b","type":"if","name":"Qualified?","x":300,"y":160,"params":{"field":"score","operator":">","value":50}},{"id":"c","type":"set","name":"Mark hot","x":520,"y":80,"params":{"fields":{"tier":"hot"}}},{"id":"d","type":"set","name":"Mark nurture","x":520,"y":260,"params":{"fields":{"tier":"nurture"}}},{"id":"e","type":"file","name":"Save lead","x":740,"y":160,"params":{"operation":"write","path":"data/lead.json"}}],"edges":[{"from":"a","to":"b"},{"from":"b","to":"c","port":"true"},{"from":"b","to":"d","port":"false"},{"from":"c","to":"e"}]}}]}"##
+}

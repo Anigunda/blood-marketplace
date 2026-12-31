@@ -1,0 +1,628 @@
+namespace bloodsheet
+
+// Pure CSV import/export (RFC 4180-ish): quoted fields, "" escapes,
+// embedded commas/newlines, CRLF or LF row endings. No file IO here;
+// callers pass bytes/text in and get text out (main.blood feeds file
+// chunks to the streaming plan/eval states below).
+//
+// Memory: the scanner yields field spans (offset/length into the input,
+// no per-field string) and can pause at a chunk boundary. Import into
+// a fresh sheet stores one packed u64 per cell over the retained input
+// text (see Sheet in lib.blood); row-local formula sheets can skip
+// storage entirely via CsvStreamPlan + CsvStreamEval.
+
+/// One CSV field as a span of the input. `value` holds the unescaped
+/// text only for quoted fields; unquoted fields are data[start..end].
+pub struct FieldSpan {
+    pub start: u64,
+    pub end: u64,
+    pub quoted: bool,
+    pub value: str,
+}
+
+pub fn FieldSpan.is_empty(f: FieldSpan) -> bool {
+    if f.quoted { f.value.is_empty() } else { f.end == f.start }
+}
+
+/// Row-at-a-time CSV scanner over borrowed bytes. With final=false a
+/// row that might continue in the next chunk is not consumed:
+/// next_row_spans returns .None with incomplete=true and pos reset to
+/// the row start, so the caller appends more bytes and retries.
+pub struct CsvScanner {
+    pub pos: u64,
+    pub done: bool,
+    pub incomplete: bool,
+}
+
+pub fn CsvScanner.new() -> CsvScanner {
+    CsvScanner { pos: 0, done: false, incomplete: false }
+}
+
+/// Next row of field spans, or .None at end / incomplete chunk.
+/// A trailing newline does not add an empty row; empty input: no rows.
+pub fn CsvScanner.next_row_spans(mut sc: CsvScanner, data: [u8], final: bool) -> Option<Vec<FieldSpan>> fails { SheetError } {
+    let row: Vec<FieldSpan> = []
+    if sc.next_row_spans_into(data, final, mut row)? {
+        Option.Some(move row)
+    } else {
+        Option.None
+    }
+}
+
+/// next_row_spans into a caller-owned buffer (cleared first), so
+/// streaming loops reuse one allocation instead of one per row.
+/// True if a row was read; false at end / incomplete chunk.
+pub fn CsvScanner.next_row_spans_into(mut sc: CsvScanner, data: [u8], final: bool, mut row: Vec<FieldSpan>) -> bool fails { SheetError } {
+    sc.incomplete = false
+    row.clear()
+    if sc.done { return false }
+    if sc.pos >= data.len() {
+        if final { sc.done = true } else { sc.incomplete = true }
+        return false
+    }
+    let row_start = sc.pos
+    loop {
+        let field = sc.next_field_span(data, final)?
+        if field.1 == 255u8 {
+            sc.pos = row_start
+            sc.incomplete = true
+            row.clear()
+            return false
+        }
+        row.push(move field.0)
+        if field.1 == 44u8 { continue }
+        if field.1 == 0u8 { sc.done = true }
+        return true
+    }
+}
+
+/// One field span plus terminator: 44 comma, 10 newline, 0 EOF,
+/// 255 need more bytes (only when final=false).
+fn CsvScanner.next_field_span(mut sc: CsvScanner, data: [u8], final: bool) -> (FieldSpan, u8) fails { SheetError } {
+    let n = data.len()
+    let start = sc.pos
+    // Fast unquoted path: skips allocating Bytes altogether (99%+ of fields on big CSVs).
+    if start < n && data[start] != 34u8 {
+        while sc.pos < n {
+            let c = data[sc.pos]
+            if c == 44u8 {
+                let end = sc.pos
+                sc.pos = sc.pos + 1
+                return (FieldSpan { start, end, quoted: false, value: "" }, 44u8)
+            }
+            if c == 13u8 || c == 10u8 {
+                if c == 13u8 && sc.pos + 1 >= n && !final {
+                    return (FieldSpan { start, end: start, quoted: false, value: "" }, 255u8)
+                }
+                let end = sc.pos
+                if c == 13u8 && sc.pos + 1 < n && data[sc.pos + 1] == 10u8 {
+                    sc.pos = sc.pos + 2
+                } else {
+                    sc.pos = sc.pos + 1
+                }
+                return (FieldSpan { start, end, quoted: false, value: "" }, 10u8)
+            }
+            sc.pos = sc.pos + 1
+        }
+        if !final {
+            return (FieldSpan { start, end: start, quoted: false, value: "" }, 255u8)
+        }
+        return (FieldSpan { start, end: sc.pos, quoted: false, value: "" }, 0u8)
+    }
+    let quoted = false
+    let in_quotes = false
+    let buf = std.bytes.Bytes.new()
+    while sc.pos < n {
+        let c = data[sc.pos]
+        if in_quotes {
+            if c == 34u8 {
+                if sc.pos + 1 < n && data[sc.pos + 1] == 34u8 {
+                    buf.push_byte(34u8)
+                    sc.pos = sc.pos + 2
+                } else {
+                    in_quotes = false
+                    sc.pos = sc.pos + 1
+                }
+            } else {
+                buf.push_byte(c)
+                sc.pos = sc.pos + 1
+            }
+        } else if c == 34u8 && sc.pos == start && !quoted {
+            in_quotes = true
+            quoted = true
+            sc.pos = sc.pos + 1
+        } else if c == 44u8 {
+            let span = make_span(sc.pos, buf, start, quoted)?
+            sc.pos = sc.pos + 1
+            return (span, 44u8)
+        } else if c == 13u8 || c == 10u8 {
+            if c == 13u8 && sc.pos + 1 >= n && !final {
+                return (FieldSpan { start, end: start, quoted: false, value: "" }, 255u8)
+            }
+            let span = make_span(sc.pos, buf, start, quoted)?
+            if c == 13u8 && sc.pos + 1 < n && data[sc.pos + 1] == 10u8 {
+                sc.pos = sc.pos + 2
+            } else {
+                sc.pos = sc.pos + 1
+            }
+            return (span, 10u8)
+        } else {
+            if quoted { buf.push_byte(c) }
+            sc.pos = sc.pos + 1
+        }
+    }
+    if !final {
+        return (FieldSpan { start, end: start, quoted: false, value: "" }, 255u8)
+    }
+    if in_quotes {
+        fail SheetError.Parse { at: n, msg: "unterminated quoted CSV field" }
+    }
+    (make_span(sc.pos, buf, start, quoted)?, 0u8)
+}
+
+fn make_span(end: u64, buf: std.bytes.Bytes, start: u64, quoted: bool) -> FieldSpan fails { SheetError } {
+    if quoted {
+        let v = buf.to_str() ?? fail SheetError.Parse { at: end, msg: "CSV field is not valid UTF-8" }
+        FieldSpan { start, end, quoted: true, value: move v }
+    } else {
+        FieldSpan { start, end, quoted: false, value: "" }
+    }
+}
+
+/// Field text: unescaped value for quoted, slice copy otherwise.
+pub fn field_text(data: [u8], span: FieldSpan) -> str fails { SheetError } {
+    if span.quoted { return span.value.clone() }
+    std.text.from_utf8_slice(data[span.start..span.end]) ??
+        fail SheetError.Parse { at: span.start, msg: "CSV field is not valid UTF-8" }
+}
+
+/// Next row as owned field strings (in-memory text, final chunk).
+fn CsvScanner.next_row(mut sc: CsvScanner, text: str) -> Option<Vec<str>> fails { SheetError } {
+    let spans = sc.next_row_spans(text, true)?
+    if spans is Option.None { return Option.None }
+    let fields = spans ?? []
+    let row: Vec<str> = Vec.with_capacity<str>(fields.len())
+    for i in 0..fields.len() {
+        row.push(move field_text(text, fields[i])?)
+    }
+    Option.Some(move row)
+}
+
+/// Parse CSV text into rows of fields.
+pub fn parse_csv(text: str) -> Vec<Vec<str>> fails { SheetError } {
+    let rows: Vec<Vec<str>> = []
+    let sc = CsvScanner.new()
+    loop {
+        let row = sc.next_row(text)?
+        if row is Option.Some(r) {
+            rows.push(move r)
+        } else {
+            break
+        }
+    }
+    rows
+}
+
+/// Append one field, quoting only when needed (comma, quote, CR/LF, or
+/// leading/trailing space). One scan, no intermediate strings.
+fn push_csv_field(mut out: str, s: str) {
+    let needs = s.starts_with(" ") || s.ends_with(" ")
+    if !needs {
+        for i in 0..s.len() {
+            let c = s.byte(i)
+            if c == 44u8 || c == 34u8 || c == 10u8 || c == 13u8 {
+                needs = true
+                break
+            }
+        }
+    }
+    if !needs {
+        out.push(s)
+        return
+    }
+    out.push("\"")
+    let seg: u64 = 0
+    for i in 0..s.len() {
+        if s.byte(i) == 34u8 {
+            out.push(s[seg..i])
+            out.push("\"\"")
+            seg = i + 1
+        }
+    }
+    out.push(s[seg..s.len()])
+    out.push("\"")
+}
+
+/// Serialize rows to CSV text (LF endings, trailing newline).
+pub fn export_csv(rows: Vec<Vec<str>>) -> str {
+    let out: str = ""
+    for r in 0..rows.len() {
+        for c in 0..rows[r].len() {
+            if c > 0 { out.push(",") }
+            push_csv_field(mut out, rows[r][c])
+        }
+        out.push("\n")
+    }
+    out
+}
+
+/// Import CSV text into a sheet starting at A1. Fields starting with
+/// "=" become formulas. Existing cells outside the imported block are
+/// kept; empty fields clear their cell. Returns (columns, rows) read.
+/// A fresh sheet gets the dense packed storage; importing over a
+/// non-empty sheet uses the sparse map (edit semantics).
+pub fn Workbook.import_csv(mut wb: Workbook, sheet: str, text: str) -> (u64, u64) fails { SheetError } {
+    wb.import_csv_owned(sheet, move text.clone())?
+}
+
+/// import_csv taking ownership of the text (dense storage retains it
+/// instead of copying; CLI path).
+pub fn Workbook.import_csv_owned(mut wb: Workbook, sheet: str, move text: str) -> (u64, u64) fails { SheetError } {
+    let idx = wb.ensure_sheet(sheet)
+    let fresh = wb.sheets[idx].cells.len() == 0 && wb.sheets[idx].dense_rows == 0
+    if !fresh || text.len() >= 4294967295 {
+        let sc = CsvScanner.new()
+        let cols: u64 = 0
+        let r: u64 = 0
+        loop {
+            let row = sc.next_row(text)?
+            if row is Option.None { break }
+            let fields = row ?? []
+            if fields.len() > cols { cols = fields.len() }
+            for c in 0..fields.len() {
+                wb.set_at_idx(idx, c, r, fields[c])
+            }
+            r = r + 1
+        }
+        return (cols, r)
+    }
+    // Dense path: retain the input, one packed u64 per cell. Rows are
+    // committed as scanned, so a parse error leaves the same partial
+    // sheet the map path would.
+    reserve_dense(mut wb, idx, text)
+    wb.sheets[idx].dense_text = move text
+    let sc = CsvScanner.new()
+    let fields: Vec<FieldSpan> = []
+    let cols: u64 = 0
+    let r: u64 = 0
+    loop {
+        if !sc.next_row_spans_into(wb.sheets[idx].dense_text, true, mut fields)? { break }
+        if fields.len() > cols { cols = fields.len() }
+        wb.sheets[idx].dense_row_off.push(wb.sheets[idx].dense_cells.len().to_u32())
+        for c in 0..fields.len() {
+            let f = fields[c]
+            if f.is_empty() {
+                wb.sheets[idx].dense_cells.push(0)
+            } else if f.quoted {
+                let qi = wb.sheets[idx].dense_quoted.len()
+                wb.sheets[idx].dense_quoted.push(f.value.clone())
+                wb.sheets[idx].dense_cells.push((qi << 32) | 4294967295)
+                if c + 1 > wb.sheets[idx].dense_dims_cols { wb.sheets[idx].dense_dims_cols = c + 1 }
+                wb.sheets[idx].dense_dims_rows = r + 1
+            } else {
+                wb.sheets[idx].dense_cells.push((f.start << 32) | (f.end - f.start))
+                if c + 1 > wb.sheets[idx].dense_dims_cols { wb.sheets[idx].dense_dims_cols = c + 1 }
+                wb.sheets[idx].dense_dims_rows = r + 1
+            }
+        }
+        r = r + 1
+        wb.sheets[idx].dense_rows = r
+    }
+    (cols, r)
+}
+
+/// Pre-size the dense vecs from a delimiter count over a 64KB sample,
+/// so growth doubling does not transiently double the packed cells.
+fn reserve_dense(mut wb: Workbook, idx: u64, text: str) {
+    let sample = std.num.min(text.len(), 65536)
+    if sample == 0 { return }
+    let cells: u64 = 1
+    let rows: u64 = 1
+    for i in 0..sample {
+        let c = text.byte(i)
+        if c == 44u8 { cells = cells + 1 }
+        else if c == 10u8 { cells = cells + 1; rows = rows + 1 }
+    }
+    let est_cells = cells * text.len() / sample + 1024
+    let est_rows = rows * text.len() / sample + 1024
+    wb.sheets[idx].dense_cells.reserve(est_cells)
+    wb.sheets[idx].dense_row_off.reserve(est_rows)
+}
+
+/// Export rows [r0, r1) of a sheet as CSV, sharing the caller's
+/// EvalCtx (chunked CLI export: output is never held whole).
+pub fn Workbook.export_csv_rows(wb: Workbook, sheet: str, cols: u64, r0: u64, r1: u64, evaluated: bool, mut ctx: EvalCtx) -> str {
+    let idx = wb.sheet_index(sheet) ?? 0
+    let out: str = ""
+    for r in r0..r1 {
+        for c in 0..cols {
+            if c > 0 { out.push(",") }
+            if evaluated {
+                push_csv_field(mut out, value_to_text(wb.value_at_ctx(sheet, c, r, mut ctx)))
+            } else {
+                push_csv_field(mut out, wb.raw_at_idx(idx, c, r))
+            }
+        }
+        out.push("\n")
+    }
+    out
+}
+
+/// Export a sheet as CSV over its used dimensions.
+/// evaluated=true writes computed values, false writes raw input/formulas.
+pub fn Workbook.export_csv(wb: Workbook, sheet: str, evaluated: bool) -> str {
+    let dims = wb.sheet_dims(sheet)
+    if dims.0 == 0 || dims.1 == 0 { return "" }
+    let ctx = EvalCtx.new()
+    wb.export_csv_rows(sheet, dims.0, 0, dims.1, evaluated, mut ctx)
+}
+
+// ---------- streaming row-local eval ----------
+//
+// A sheet whose formulas only reference their own row (the common
+// 1M-row shape: =A2*B2, =TITLECASE(A2), =SUM(A2:C2)) never needs to
+// be stored: CsvStreamPlan scans the input once for dimensions and
+// eligibility, CsvStreamEval rescans and evaluates/outputs row by
+// row. Anything else (cross-row refs, whole-column aggregates,
+// other sheets, parse/UTF-8 errors) reports ineligible and the
+// caller falls back to dense import + chunked export, so semantics
+// are identical either way. The eligibility scan is conservative:
+// any token it cannot prove row-local makes the sheet ineligible.
+
+pub struct CsvStreamPlan {
+    pub cols: u64,
+    pub rows: u64,
+    pub eligible: bool,
+    row: u64,
+    sc: CsvScanner,
+    scratch: Vec<FieldSpan>,
+    failed: bool,
+}
+
+pub fn CsvStreamPlan.new() -> CsvStreamPlan {
+    CsvStreamPlan { cols: 0, rows: 0, eligible: true, row: 0, sc: CsvScanner.new(), scratch: [], failed: false }
+}
+
+    /// Bytes consumed from the fed buffer; caller drops that prefix.
+    pub fn CsvStreamPlan.take_consumed(mut plan: CsvStreamPlan) -> u64 {
+        let n = plan.sc.pos
+        plan.sc.pos = 0
+        n
+    }
+
+    pub fn CsvStreamPlan.incomplete(plan: CsvStreamPlan) -> bool { plan.sc.incomplete }
+    pub fn CsvStreamPlan.finished(plan: CsvStreamPlan) -> bool { plan.sc.done || plan.failed }
+
+    /// Feed one chunk; final=true at EOF. Parse/UTF-8 errors and
+    /// non-row-local formulas set eligible=false (fallback path
+    /// reproduces the exact old behaviour, incl. partial import).
+    pub fn CsvStreamPlan.feed(mut plan: CsvStreamPlan, data: [u8], final: bool) {
+        if plan.failed || !plan.eligible { return }
+        loop {
+            let got = plan.sc.next_row_spans_into(data, final, mut plan.scratch) ?? {
+                plan.eligible = false
+                plan.failed = true
+                return
+            }
+            if !got { return }
+            let fields = plan.scratch
+            for c in 0..fields.len() {
+                let f = fields[c]
+                if f.is_empty() { continue }
+                if c + 1 > plan.cols { plan.cols = c + 1 }
+                plan.rows = plan.row + 1
+                if f.quoted {
+                    if !formula_field_row_local(f.value, plan.row) {
+                        plan.eligible = false
+                        return
+                    }
+                } else {
+                    if (try std.bytes.validate_utf8(data[f.start..f.end])).is_err() {
+                        plan.eligible = false
+                        plan.failed = true
+                        return
+                    }
+                    if is_formula_bytes(data[f.start..f.end]) &&
+                        !formula_bytes_row_local(data[f.start..f.end], plan.row) {
+                        plan.eligible = false
+                        return
+                    }
+                }
+            }
+            plan.row = plan.row + 1
+        }
+}
+
+/// Eligibility + dimensions for in-memory text (tests, small inputs).
+pub fn csv_stream_plan_text(text: str) -> Option<(u64, u64)> {
+    let plan = CsvStreamPlan.new()
+    plan.feed(text, true)
+    if plan.eligible { Option.Some((plan.cols, plan.rows)) } else { Option.None }
+}
+
+fn is_formula_bytes(data: [u8]) -> bool {
+    let i: u64 = 0
+    while i < data.len() && (data[i] == 32u8 || data[i] == 9u8) { i = i + 1 }
+    i < data.len() && data[i] == 61u8
+}
+
+fn formula_field_row_local(value: str, row: u64) -> bool {
+    if !is_formula_bytes(value) { return true }
+    formula_bytes_row_local(value, row)
+}
+
+/// Conservative token scan: true only if every ref/range endpoint in
+/// the formula is on `row` (0-based) of Sheet1 (or unqualified), every
+/// other identifier is a function call or TRUE/FALSE, and string
+/// literals (which may contain ref-like text) are skipped.
+fn formula_bytes_row_local(data: [u8], row: u64) -> bool {
+    let n = data.len()
+    let i: u64 = 0
+    while i < n {
+        let c = data[i]
+        if c == 34u8 {
+            // String literal, "" is an escaped quote.
+            i = i + 1
+            let closed = false
+            while i < n {
+                if data[i] == 34u8 {
+                    if i + 1 < n && data[i + 1] == 34u8 { i = i + 2 }
+                    else { i = i + 1; closed = true; break }
+                } else { i = i + 1 }
+            }
+            if !closed { return false }
+            continue
+        }
+        if c == 39u8 {
+            // Quoted sheet name: only 'Sheet1'! is row-local here.
+            i = i + 1
+            let start = i
+            let closed = false
+            while i < n {
+                if data[i] == 39u8 {
+                    if i + 1 < n && data[i + 1] == 39u8 { i = i + 2 }
+                    else { closed = true; break }
+                } else { i = i + 1 }
+            }
+            if !closed { return false }
+            if !bytes_eq_ignore_case(data[start..i], "Sheet1") { return false }
+            i = i + 1
+            if i >= n || data[i] != 33u8 { return false }
+            i = i + 1
+            continue
+        }
+        if is_digit(c) || (c == 46u8 && i + 1 < n && is_digit(data[i + 1])) {
+            // Number (incl. exponent, so 1E5 is not a ref to E5).
+            while i < n && (is_digit(data[i]) || data[i] == 46u8) { i = i + 1 }
+            if i < n && (data[i] == 101u8 || data[i] == 69u8) {
+                let j = i + 1
+                if j < n && (data[j] == 43u8 || data[j] == 45u8) { j = j + 1 }
+                if j < n && is_digit(data[j]) {
+                    i = j
+                    while i < n && is_digit(data[i]) { i = i + 1 }
+                }
+            }
+            if i < n && (is_alpha(data[i]) || data[i] == 95u8 || data[i] == 36u8) { return false }
+            continue
+        }
+        if is_alpha(c) || c == 95u8 || c == 36u8 {
+            let start = i
+            while i < n && (is_alpha(data[i]) || is_digit(data[i]) ||
+                    data[i] == 95u8 || data[i] == 46u8 || data[i] == 36u8) {
+                i = i + 1
+            }
+            let tok = data[start..i]
+            let j = i
+            while j < n && (data[j] == 32u8 || data[j] == 9u8) { j = j + 1 }
+            if j < n && data[j] == 40u8 { continue }
+            if j < n && data[j] == 33u8 {
+                // Sheet prefix: only Sheet1 is the streamed sheet.
+                if !bytes_eq_ignore_case(tok, "Sheet1") { return false }
+                i = j + 1
+                continue
+            }
+            if bytes_eq_ignore_case(tok, "TRUE") || bytes_eq_ignore_case(tok, "FALSE") { continue }
+            let ref_row = ref_token_row(tok)
+            if ref_row is Option.None { return false }
+            if (ref_row ?? 0) != row { return false }
+            continue
+        }
+        if c == 33u8 { return false }
+        i = i + 1
+    }
+    true
+}
+
+fn bytes_eq_ignore_case(data: [u8], s: str) -> bool {
+    if data.len() != s.len() { return false }
+    for i in 0..data.len() {
+        if upper_byte(data[i]) != upper_byte(s.byte(i)) { return false }
+    }
+    true
+}
+
+/// "$A$12" / "AA10" -> 0-based row; .None if not exactly a cell ref.
+fn ref_token_row(tok: [u8]) -> Option<u64> {
+    let i: u64 = 0
+    if i < tok.len() && tok[i] == 36u8 { i = i + 1 }
+    let letters: u64 = 0
+    while i < tok.len() && is_alpha(tok[i]) { letters = letters + 1; i = i + 1 }
+    if i < tok.len() && tok[i] == 36u8 { i = i + 1 }
+    let row: u64 = 0
+    let digits: u64 = 0
+    while i < tok.len() && is_digit(tok[i]) {
+        if row < 1000000000000 { row = row * 10 + (tok[i] - 48u8).to_u64() }
+        digits = digits + 1
+        i = i + 1
+    }
+    if letters == 0 || digits == 0 || i != tok.len() || row == 0 { return Option.None }
+    Option.Some(row - 1)
+}
+
+pub struct CsvStreamEval {
+    pub cols: u64,
+    pub rows: u64,
+    row: u64,
+    sc: CsvScanner,
+    wb: Workbook,
+    ctx: EvalCtx,
+    scratch: Vec<FieldSpan>,
+    raw: Vec<str>,
+    out: str,
+    failed: bool,
+}
+
+pub fn CsvStreamEval.new(cols: u64, rows: u64) -> CsvStreamEval {
+    let wb = Workbook.new()
+    let _ = wb.ensure_sheet("Sheet1")
+    CsvStreamEval {
+        cols, rows, row: 0, sc: CsvScanner.new(), wb,
+        ctx: EvalCtx.new(), scratch: [], raw: [], out: "", failed: false,
+    }
+}
+
+    pub fn CsvStreamEval.take_consumed(mut st: CsvStreamEval) -> u64 {
+        let n = st.sc.pos
+        st.sc.pos = 0
+        n
+    }
+
+    pub fn CsvStreamEval.incomplete(st: CsvStreamEval) -> bool { st.sc.incomplete }
+    pub fn CsvStreamEval.finished(st: CsvStreamEval) -> bool { st.row >= st.rows || st.sc.done || st.failed }
+
+    /// Feed one chunk, returning evaluated CSV output ready to write
+    /// ("" while buffering). Only called after a successful plan over
+    /// the same input, so parse errors here mean the input changed.
+    pub fn CsvStreamEval.feed(mut st: CsvStreamEval, data: [u8], final: bool) -> str {
+        loop {
+            if st.row >= st.rows || st.failed { break }
+            let got = st.sc.next_row_spans_into(data, final, mut st.scratch) ?? {
+                st.failed = true
+                break
+            }
+            if !got { break }
+            st.raw.clear()
+            for c in 0..st.scratch.len() {
+                st.raw.push(move field_text(data, st.scratch[c]) ?? "")
+            }
+            st.ctx.set_row(st.row, move st.raw)
+            for c in 0..st.cols {
+                if c > 0 { st.out.push(",") }
+                push_csv_field(mut st.out, value_to_text(st.wb.value_at_ctx("Sheet1", c, st.row, mut st.ctx)))
+            }
+            st.out.push("\n")
+            st.raw = st.ctx.take_row_raw()
+            st.row = st.row + 1
+            if st.out.len() >= 262144 { break }
+        }
+        if st.out.len() >= 262144 || st.finished() {
+            return std.mem.take(mut st.out)
+        }
+        ""
+}
+
+/// Stream-evaluate in-memory text (tests, small inputs).
+pub fn csv_stream_eval_text(text: str, cols: u64, rows: u64) -> str {
+    let st = CsvStreamEval.new(cols, rows)
+    st.feed(text, true)
+}

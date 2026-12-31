@@ -1,0 +1,324 @@
+namespace bloodsheet
+
+/// Table-driven CRC32 (was 8 bit-steps per byte). The 256-entry table is
+/// built per call: ~2k ops, noise next to sheet XML, and no global state.
+pub fn crc32(data: [u8]) -> u32 {
+    let table: Vec<u32> = Vec.with_capacity<u32>(256)
+    for n in 0..256 {
+        let c: u32 = n.to_u32()
+        for _ in 0..8 {
+            if c & 1 == 1 { c = (c >> 1) ^ 3988292384 } else { c = c >> 1 }
+        }
+        table.push(c)
+    }
+    let crc: u32 = 4294967295
+    for i in 0..data.len() {
+        crc = table[((crc ^ data[i].to_u32()) & 255).to_u64()] ^ (crc >> 8)
+    }
+    crc ^ 4294967295
+}
+
+pub struct ZipEntry {
+    pub name: str
+    pub data: Vec<u8>
+}
+
+pub fn zip_store(entries: Vec<ZipEntry>) -> Vec<u8> {
+    let total: u64 = 0
+    for e in 0..entries.len() { total = total + entries[e].data.len() + entries[e].name.len() + 76 }
+    let out = std.bytes.Bytes.with_capacity(total + 22)
+    let central = std.bytes.Bytes.with_capacity(entries.len() * 64)
+    for e in 0..entries.len() {
+        let name_bytes = std.bytes.of_str(entries[e].name)
+        let data = entries[e].data
+        let crc = crc32(data)
+        let offset = out.len()
+        out.push_u32_le(67324752u32)
+        out.push_u16_le(20)
+        out.push_u16_le(2048)
+        out.push_u16_le(0)
+        out.push_u16_le(0)
+        out.push_u16_le(0)
+        out.push_u32_le(crc)
+        out.push_u32_le(data.len().to_u32())
+        out.push_u32_le(data.len().to_u32())
+        out.push_u16_le(name_bytes.len().to_u16())
+        out.push_u16_le(0)
+        out.push_bytes(name_bytes)
+        out.push_bytes(data)
+        central.push_u32_le(33639248u32)
+        central.push_u16_le(20)
+        central.push_u16_le(20)
+        central.push_u16_le(2048)
+        central.push_u16_le(0)
+        central.push_u16_le(0)
+        central.push_u16_le(0)
+        central.push_u32_le(crc)
+        central.push_u32_le(data.len().to_u32())
+        central.push_u32_le(data.len().to_u32())
+        central.push_u16_le(name_bytes.len().to_u16())
+        central.push_u16_le(0)
+        central.push_u16_le(0)
+        central.push_u16_le(0)
+        central.push_u16_le(0)
+        central.push_u32_le(0u32)
+        central.push_u32_le(offset.to_u32())
+        central.push_bytes(name_bytes)
+    }
+    let central_offset = out.len()
+    let central_len = central.len()
+    out.push_bytes(central.view_of())
+    out.push_u32_le(101010256u32)
+    out.push_u16_le(0)
+    out.push_u16_le(0)
+    out.push_u16_le(entries.len().to_u16())
+    out.push_u16_le(entries.len().to_u16())
+    out.push_u32_le(central_len.to_u32())
+    out.push_u32_le(central_offset.to_u32())
+    out.push_u16_le(0)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Single-pass XML escape appended in place; also strips XML 1.0 illegal control bytes.
+pub fn xml_escape_into(mut out: str, s: str) {
+    let seg: u64 = 0
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        let illegal_ctrl = c < 32u8 && c != 9u8 && c != 10u8 && c != 13u8
+        if c == 38u8 || c == 60u8 || c == 62u8 || c == 34u8 || c == 39u8 || illegal_ctrl {
+            out.push(s[seg..i])
+            if c == 38u8 { out.push("&amp;") }
+            else if c == 60u8 { out.push("&lt;") }
+            else if c == 62u8 { out.push("&gt;") }
+            else if c == 34u8 { out.push("&quot;") }
+            else if c == 39u8 { out.push("&apos;") }
+            seg = i + 1
+        }
+    }
+    out.push(s[seg..s.len()])
+}
+
+pub fn xml_escape(s: str) -> str {
+    let out: str = ""
+    xml_escape_into(mut out, s)
+    out
+}
+
+fn sanitize_xlsx_sheet_name(name: str) -> str {
+    let out: str = ""
+    let chars: u64 = 0
+    let run: u64 = 0
+    let i: u64 = 0
+    while i < name.len() {
+        let c = name.byte(i)
+        let is_lead = (c & 192u8) != 128u8
+        if is_lead && chars >= 31 { break }
+        if c == 92u8 || c == 47u8 || c == 63u8 || c == 42u8 || c == 91u8 || c == 93u8 || c == 58u8 || c < 32u8 {
+            if i > run { out.push(name[run..i]) }
+            out.push("_")
+            run = i + 1
+            chars += 1
+        } else if is_lead {
+            chars += 1
+        }
+        i += 1
+    }
+    if i > run { out.push(name[run..i]) }
+    if out.trim().is_empty() { return "Sheet1" }
+    out
+}
+
+fn push_xlsx_cell(mut out: str, wb: Workbook, sheet: str, c: u64, r: u64, raw: str, mut ctx: EvalCtx) {
+    let value = wb.value_at_ctx(sheet, c, r, mut ctx)
+    let trimmed = raw.trim()
+    out.push("<c r=\"")
+    out.push(col_name(c))
+    std.text.push_u64(mut out, r + 1)
+    if trimmed.starts_with("=") {
+        let fbody = trimmed[1..trimmed.len()]
+        match value {
+            Value.Num { v: n } => {
+                if is_finite_f64(n) {
+                    out.push("\"><f>")
+                    xml_escape_into(mut out, fbody)
+                    out.push("</f><v>")
+                    out.push(value_to_text(value))
+                    out.push("</v></c>")
+                } else {
+                    out.push("\" t=\"e\"><f>")
+                    xml_escape_into(mut out, fbody)
+                    out.push("</f><v>#NUM!</v></c>")
+                }
+            }
+            Value.Bool { v } => {
+                out.push("\" t=\"b\"><f>")
+                xml_escape_into(mut out, fbody)
+                out.push("</f><v>")
+                out.push(if v { "1" } else { "0" })
+                out.push("</v></c>")
+            }
+            Value.Err { code } => {
+                out.push("\" t=\"e\"><f>")
+                xml_escape_into(mut out, fbody)
+                out.push("</f><v>")
+                xml_escape_into(mut out, code)
+                out.push("</v></c>")
+            }
+            _ => {
+                out.push("\" t=\"str\"><f>")
+                xml_escape_into(mut out, fbody)
+                out.push("</f><v>")
+                xml_escape_into(mut out, value_to_text(value))
+                out.push("</v></c>")
+            }
+        }
+    } else {
+        match value {
+            Value.Num { v: n } => {
+                if is_finite_f64(n) {
+                    out.push("\"><v>")
+                    out.push(value_to_text(value))
+                    out.push("</v></c>")
+                } else {
+                    out.push("\" t=\"e\"><v>#NUM!</v></c>")
+                }
+            }
+            Value.Bool { v } => {
+                out.push("\" t=\"b\"><v>")
+                out.push(if v { "1" } else { "0" })
+                out.push("</v></c>")
+            }
+            Value.Err { code } => {
+                out.push("\" t=\"e\"><v>")
+                xml_escape_into(mut out, code)
+                out.push("</v></c>")
+            }
+            _ => {
+                let preserve = raw.starts_with(" ") || raw.ends_with(" ") || raw.starts_with("\t") || raw.ends_with("\t")
+                if preserve {
+                    out.push("\" t=\"inlineStr\"><is><t xml:space=\"preserve\">")
+                } else {
+                    out.push("\" t=\"inlineStr\"><is><t>")
+                }
+                xml_escape_into(mut out, raw)
+                out.push("</t></is></c>")
+            }
+        }
+    }
+}
+
+pub fn sheet_xml(wb: Workbook, sheet: str) -> str {
+    let idx = wb.sheet_index(sheet) ?? 0
+    let ctx = EvalCtx.new()
+    let out = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<worksheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\"><sheetData>"
+    if !wb.sheet_has_dense(idx) {
+        // Sparse fast path: iterate populated cells sorted by (row, col) so a single cell
+        // at ZZZ100000 never loops over 1.8 billion empty coordinates.
+        let keys = wb.sheet_sparse_keys(idx)
+        let coords: Vec<(u64, u64)> = []
+        for i in 0..keys.len() {
+            let rc = parse_addr(keys[i]) ?? continue
+            if wb.raw_at_idx(idx, rc.0, rc.1).len() > 0 {
+                coords.push((rc.1, rc.0)) // (row, col)
+            }
+        }
+        // Sort by (row, col)
+        for i in 1..coords.len() {
+            let cur = coords[i]
+            let j = i
+            while j > 0 && (coords[j - 1].0 > cur.0 || (coords[j - 1].0 == cur.0 && coords[j - 1].1 > cur.1)) {
+                coords[j] = coords[j - 1]
+                j = j - 1
+            }
+            coords[j] = cur
+        }
+        let open_row: u64 = 18446744073709551615
+        for i in 0..coords.len() {
+            let r = coords[i].0
+            let c = coords[i].1
+            if r != open_row {
+                if open_row != 18446744073709551615 { out.push("</row>") }
+                out.push("<row r=\"")
+                std.text.push_u64(mut out, r + 1)
+                out.push("\">")
+                open_row = r
+            }
+            let raw = wb.raw_at_idx(idx, c, r)
+            push_xlsx_cell(mut out, wb, sheet, c, r, raw, mut ctx)
+        }
+        if open_row != 18446744073709551615 { out.push("</row>") }
+        out.push("</sheetData></worksheet>")
+        return out
+    }
+    let dims = wb.sheet_dims(sheet)
+    for r in 0..dims.1 {
+        out.push("<row r=\"")
+        std.text.push_u64(mut out, r + 1)
+        out.push("\">")
+        for c in 0..dims.0 {
+            let raw = wb.raw_at_idx(idx, c, r)
+            if raw.len() == 0 { continue }
+            push_xlsx_cell(mut out, wb, sheet, c, r, raw, mut ctx)
+        }
+        out.push("</row>")
+    }
+    out.push("</sheetData></worksheet>")
+    out
+}
+
+pub fn workbook_xlsx(wb: Workbook) -> Vec<u8> {
+    let names = wb.sheet_names()
+    let sheet_names: Vec<str> = if names.len() == 0 { ["Sheet1"] } else { names }
+    let content_types = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\"><Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/><Default Extension=\"xml\" ContentType=\"application/xml\"/><Override PartName=\"/xl/workbook.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml\"/>"
+    for i in 0..sheet_names.len() {
+        content_types.push("<Override PartName=\"/xl/worksheets/sheet${i + 1}.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml\"/>")
+    }
+    content_types.push("</Types>")
+    let rels = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"><Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument\" Target=\"xl/workbook.xml\"/></Relationships>"
+    let workbook = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<workbook xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\"><sheets>"
+    for i in 0..sheet_names.len() {
+        workbook.push("<sheet name=\"${xml_escape(sanitize_xlsx_sheet_name(sheet_names[i]))}\" sheetId=\"${i + 1}\" r:id=\"rId${i + 1}\"/>")
+    }
+    workbook.push("</sheets></workbook>")
+    let wb_rels = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">"
+    for i in 0..sheet_names.len() {
+        wb_rels.push("<Relationship Id=\"rId${i + 1}\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet\" Target=\"worksheets/sheet${i + 1}.xml\"/>")
+    }
+    wb_rels.push("</Relationships>")
+    let entries: Vec<ZipEntry> = [
+        ZipEntry { name: "[Content_Types].xml", data: std.bytes.of_str(content_types) },
+        ZipEntry { name: "_rels/.rels", data: std.bytes.of_str(rels) },
+        ZipEntry { name: "xl/workbook.xml", data: std.bytes.of_str(workbook) },
+        ZipEntry { name: "xl/_rels/workbook.xml.rels", data: std.bytes.of_str(wb_rels) },
+    ]
+    for i in 0..sheet_names.len() {
+        entries.push(ZipEntry { name: "xl/worksheets/sheet${i + 1}.xml", data: std.bytes.of_str(sheet_xml(wb, sheet_names[i])) })
+    }
+    zip_store(entries)
+}
+
+test "xlsx zip structure and cell types" {
+    let wb = Workbook.new()
+    wb.set_at("Sheet1", 0, 0, "10")
+    wb.set_at("Sheet1", 0, 1, "20")
+    wb.set_at("Sheet1", 0, 2, "=SUM(A1:A2)")
+    wb.set_at("Sheet1", 1, 0, "TRUE")
+    wb.set_at("Sheet1", 1, 1, "=NORMALIZEPHONE(\"9876543210\")")
+    wb.set_at("Sheet1", 1, 2, "=1/0")
+    wb.set_at("Sheet1", 2, 0, "hello")
+    let bytes = workbook_xlsx(wb)
+    assert bytes.len() > 200
+    assert bytes[0] == 80
+    assert bytes[1] == 75
+    let xml = sheet_xml(wb, "Sheet1")
+    assert xml.contains("<f>SUM(A1:A2)</f><v>30</v>")
+    assert xml.contains("t=\"b\"><v>1</v>")
+    assert xml.contains("t=\"str\"><f>NORMALIZEPHONE(&quot;9876543210&quot;)</f><v>+919876543210</v>")
+    assert xml.contains("t=\"e\"><f>1/0</f><v>#DIV/0!</v>")
+    assert xml.contains("t=\"inlineStr\"><is><t>hello</t></is>")
+    assert xml_escape("a'b\u{1}c") == "a&apos;bc"
+}
+
+test "crc32 known" {
+    assert crc32(std.bytes.of_str("123456789")) == 3421780262
+}

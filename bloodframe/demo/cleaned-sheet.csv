@@ -1,0 +1,41 @@
+order_id,customer_name,city,phone,order_date,product,quantity,amount,payment_method
+ORD-1001,Ananya Sharma,Hyderabad,+919876543210,2026-12-01,Wireless Earbuds,1,2499,UPI
+ORD-1002,Rohan Mehta,Mumbai,+919876543211,2026-12-01,Mechanical Keyboard,1,5999,Credit Card
+ORD-1003,Priya Nair,Bengaluru,+919876543212,2026-12-02,Yoga Mat,2,1298.5,upi
+ORD-1004,Arjun Patel,Ahmedabad,+919876543213,2026-12-03,Protein Powder 1kg,1,3299,Debit Card
+ORD-1005,Sneha Reddy,Hyderabad,+919876543214,2026-12-03,Running Shoes,1,4799,UPI
+ORD-1006,Vikram Singh,Delhi,+919876543215,2026-12-04,Desk Lamp,2,1598,Cash on Delivery
+ORD-1007,Meera Iyer,Chennai,,2026-12-05,Cotton Kurti,1,1299,UPI
+ORD-1008,Kabir Malhotra,Mumbai,+919876543217,2026-12-05,Bluetooth Speaker,1,3499,
+ORD-1009,Divya Menon,Kochi,+919876543218,2026-12-06,Ayurvedic Hair Oil,3,897,UPI
+ORD-1010,Rahul Verma,Pune,+919876543219,2026-12-06,Laptop Stand,1,1899,Net Banking
+ORD-1011,Ishita Bose,Kolkata,+919876543220,2026-12-07,Handloom Saree,1,6750,Credit Card
+ORD-1012,Nikhil Rao,Bengaluru,+919876543221,2026-12-07,Smart Watch,1,8999,EMI
+ORD-1013,Ananya Sharma,Hyderabad,+919876543210,2026-12-08,Phone Case,2,598,UPI
+ORD-1014,Sameer Khan,Delhi,,2026-12-08,Backpack,1,2199,UPI
+ORD-1015,Lakshmi Prasad,Chennai,+919876543224,2026-12-09,Filter Coffee Powder 500g,2,760,upi
+ORD-1016,Aditya Kulkarni,Pune,+919876543225,2026-12-09,Office Chair,1,12499,Credit Card
+ORD-1017,Ritu Malhotra,Jaipur,+919876543226,2026-12-10,Block Print Bedsheet,1,1449,UPI
+ORD-1018,Manish Gupta,Lucknow,+919876543227,2026-12-10,Air Purifier Filter,1,1999,Debit Card
+ORD-1019,Kavita Joshi,Ahmedabad,+919876543228,2026-12-11,Stainless Steel Bottle,2,1198,UPI
+ORD-1020,Deepak Yadav,Patna,+919876543229,2026-12-11,Study Table,1,7299,Cash on Delivery
+ORD-1021,Nandini Rao,Hyderabad,+919876543230,2026-12-12,Millet Snacks Combo,4,796,UPI
+ORD-1022,Varun Chawla,Mumbai,+919876543231,2026-12-12,Noise Cancelling Headphones,1,14999,Credit Card
+ORD-1023,Pooja Desai,Surat,+919876543232,2026-12-13,Anarkali Dress,1,2899,
+ORD-1024,Suresh Kumar,Chennai,,2026-12-13,Pressure Cooker 5L,1,2499,UPI
+ORD-1001,Ananya Sharma,Hyderabad,+919876543210,2026-12-01,Wireless Earbuds,1,2499,UPI
+ORD-1026,Harsh Vardhan,Delhi,+919876543235,2026-12-14,Gaming Mouse,1,2799,UPI
+ORD-1027,Shreya Pillai,Kochi,+919876543236,2026-12-14,Coconut Oil 1L,2,698,upi
+ORD-1028,Gaurav Bhatt,Jaipur,+919876543237,2026-12-15,Winter Jacket,1,3999,Debit Card
+ORD-1029,Neha Kapoor,Bengaluru,+919876543238,2026-12-15,Skincare Serum,1,999,UPI
+ORD-1030,Rajesh Pillai,,+919876543239,2026-12-16,Spice Box,1,649,UPI
+ORD-1031,Farhan Ali,Hyderabad,+919876543240,2026-12-16,True Wireless Buds,1,1799,EMI
+ORD-1032,Tanya Singh,Kolkata,+919876543241,2026-12-17,Leather Wallet,1,1199,Credit Card
+ORD-1033,Mohit Agarwal,Surat,+919876543242,2026-12-17,Diamond Pendant,1,24999,Credit Card
+ORD-1034,Anjali Gupta,Lucknow,+919876543243,2026-12-18,Woollen Shawl,2,2398,UPI
+ORD-1035,Kiran Kumar,Patna,+919876543244,2026-12-18,Ceiling Fan,1,3199,Cash on Delivery
+ORD-1036,Revathi S,Chennai,+919876543245,2026-12-19,Silk Scarf,1,,UPI
+ORD-1037,Imran Sheikh,Mumbai,+919876543246,2026-12-19,Perfume 100ml,1,1599,UPI
+ORD-1038,Gauri Patil,Pune,+919876543247,2026-12-20,Electric Kettle,1,1349,Net Banking
+ORD-1039,Abhishek Roy,Kolkata,+919876543248,2026-12-20,Graphic T-Shirt,2,1198,upi
+ORD-1040,Smita Kulkarni,Ahmedabad,+919876543249,2026-12-21,Ceramic Dinner Set,1,4299,UPI

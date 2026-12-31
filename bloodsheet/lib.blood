@@ -1,0 +1,441 @@
+namespace bloodsheet
+
+// BloodSheet core model: workbook / sheet / cell values.
+// Pure logic only: no UI, no server, no host effects (caps: []).
+// Formula parsing/evaluation lives in formula.blood, CSV in csv.blood.
+
+/// A computed cell value. Errors are values (spreadsheet style), not failures.
+pub enum Value {
+    Empty,
+    Num { v: f64 },
+    Text { v: str },
+    Bool { v: bool },
+    Err { code: str },
+}
+
+/// API-level failures (bad address, duplicate sheet, parse error surfaced
+/// by parse_formula). Cell evaluation itself returns Value.Err instead.
+@derive(Show)
+pub enum SheetError {
+    Parse { at: u64, msg: str },
+    BadAddress { addr: str },
+    DuplicateSheet { name: str },
+    NoSheet { name: str },
+}
+
+/// One sheet: sparse map from normalized address ("B12") to raw input.
+/// Raw input starting with "=" is a formula; anything else is a literal
+/// (number / TRUE / FALSE / text, inferred at evaluation time).
+///
+/// Bulk CSV import instead fills the dense block: the input text is kept
+/// once and each cell is one packed u64 (offset<<32 | length into that
+/// text; length 0xFFFFFFFF means the offset indexes dense_quoted, for
+/// quoted fields whose unescaped value is not a slice of the input).
+/// That is 8 bytes/cell + the input, vs a map entry + two strings/cell.
+/// Edits after import go to the sparse map, which wins on lookup; an
+/// empty map value is a tombstone clearing a dense cell.
+pub struct Sheet {
+    name: str,
+    cells: Map<str, str>,
+    styles: Map<str, str>,
+    dense_text: str,
+    dense_cells: Vec<u64>,
+    dense_row_off: Vec<u32>,
+    dense_quoted: Vec<str>,
+    dense_rows: u64,
+    dense_dims_cols: u64,
+    dense_dims_rows: u64,
+}
+
+fn empty_sheet(name: str) -> Sheet {
+    Sheet {
+        name: name.clone(),
+        cells: Map.new<str, str>(),
+        styles: Map.new<str, str>(),
+        dense_text: "",
+        dense_cells: [],
+        dense_row_off: [],
+        dense_quoted: [],
+        dense_rows: 0,
+        dense_dims_cols: 0,
+        dense_dims_rows: 0,
+    }
+}
+
+/// A workbook: ordered sheets, looked up case-insensitively by name.
+pub struct Workbook {
+    name: str,
+    sheets: Vec<Sheet>,
+}
+
+pub fn Workbook.new() -> Workbook {
+    Workbook { name: "BloodSheet Workbook", sheets: [] }
+}
+
+pub fn Workbook.get_name(wb: Workbook) -> str { wb.name.clone() }
+pub fn Workbook.set_name(mut wb: Workbook, name: str) {
+    if !name.trim().is_empty() { wb.name = name.trim().clone() }
+}
+
+pub fn Workbook.sheet_has_dense(wb: Workbook, i: u64) -> bool {
+    i < wb.sheets.len() && wb.sheets[i].dense_rows > 0
+}
+
+pub fn Workbook.sheet_sparse_keys(wb: Workbook, i: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    if i >= wb.sheets.len() { return out }
+    for key in wb.sheets[i].cells.keys_view() {
+        out.push(key.clone())
+    }
+    for key in wb.sheets[i].styles.keys_view() {
+        if !wb.sheets[i].cells.contains(key) { out.push(key.clone()) }
+    }
+    out
+}
+
+pub fn Workbook.set_style_cell(mut wb: Workbook, sheet: str, addr: str, style_json: str) -> () fails { SheetError } {
+    let rc = parse_addr(addr)?
+    let i = wb.ensure_sheet(sheet)
+    let key = addr_name(rc.0, rc.1)
+    if style_json.is_empty() || style_json == "{}" {
+        let _ = wb.sheets[i].styles.remove(key)
+    } else {
+        wb.sheets[i].styles.insert(move key, style_json.clone())
+    }
+}
+
+pub fn Workbook.style_at_idx(wb: Workbook, i: u64, col: u64, row: u64) -> str {
+    if i >= wb.sheets.len() || wb.sheets[i].styles.len() == 0 { return "" }
+    wb.sheets[i].styles.lookup(addr_name(col, row)) ?? ""
+}
+
+/// Index of a sheet by name (case-insensitive), or .None.
+pub fn Workbook.sheet_index(wb: Workbook, name: str) -> Option<u64> {
+    for i in 0..wb.sheets.len() {
+        if wb.sheets[i].name == name || eq_ignore_case(wb.sheets[i].name, name) {
+            return Option.Some(i)
+        }
+    }
+    Option.None
+}
+
+pub fn Workbook.sheet_names(wb: Workbook) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..wb.sheets.len() {
+        out.push(wb.sheets[i].name.clone())
+    }
+    out
+}
+
+/// Add a sheet. Fails on a duplicate name (case-insensitive).
+pub fn Workbook.add_sheet(mut wb: Workbook, name: str) -> u64 fails { SheetError } {
+    if wb.sheet_index(name).is_some() {
+        fail SheetError.DuplicateSheet { name: name.clone() }
+    }
+    wb.sheets.push(move empty_sheet(name))
+    wb.sheets.len() - 1
+}
+
+/// Add the sheet if missing; returns its index either way.
+pub fn Workbook.ensure_sheet(mut wb: Workbook, name: str) -> u64 {
+    let found = wb.sheet_index(name)
+    if found is Option.Some(i) { return i }
+    wb.sheets.push(move empty_sheet(name))
+    wb.sheets.len() - 1
+}
+
+/// Set a cell's raw input (e.g. "42", "hello", "=SUM(A1:A5)").
+/// The sheet is created if missing. Empty raw clears the cell.
+pub fn Workbook.set_cell(mut wb: Workbook, sheet: str, addr: str, raw: str) -> () fails { SheetError } {
+    let rc = parse_addr(addr)?
+    let i = wb.ensure_sheet(sheet)
+    wb.set_at_idx(i, rc.0, rc.1, raw)
+}
+
+/// Set by 0-based column/row.
+pub fn Workbook.set_at(mut wb: Workbook, sheet: str, col: u64, row: u64, raw: str) {
+    let i = wb.ensure_sheet(sheet)
+    wb.set_at_idx(i, col, row, raw)
+}
+
+/// set_at with the sheet already resolved (bulk import loops).
+/// Clearing a cell of a dense-imported sheet leaves an empty tombstone
+/// in the sparse map so the dense value stays hidden.
+pub fn Workbook.set_at_idx(mut wb: Workbook, i: u64, col: u64, row: u64, raw: str) {
+    let key = addr_name(col, row)
+    if raw.is_empty() && wb.sheets[i].dense_rows == 0 {
+        let _ = wb.sheets[i].cells.remove(key)
+    } else {
+        wb.sheets[i].cells.insert(move key, raw.clone())
+    }
+}
+
+/// Raw input of a cell, "" if empty or sheet missing.
+pub fn Workbook.raw_cell(wb: Workbook, sheet: str, addr: str) -> str {
+    let rc = parse_addr(addr) ?? return ""
+    wb.raw_at(sheet, rc.0, rc.1)
+}
+
+pub fn Workbook.raw_at(wb: Workbook, sheet: str, col: u64, row: u64) -> str {
+    let idx = wb.sheet_index(sheet)
+    if idx is Option.Some(i) {
+        return wb.raw_at_idx(i, col, row)
+    }
+    ""
+}
+
+/// Raw input by resolved sheet index: sparse map (edits/tombstones)
+/// first, then the dense import block. No address string is built
+/// when the sparse map is empty (the bulk-import hot path).
+pub fn Workbook.raw_at_idx(wb: Workbook, i: u64, col: u64, row: u64) -> str {
+    if wb.sheets[i].cells.len() > 0 {
+        let hit = wb.sheets[i].cells.lookup(addr_name(col, row))
+        if hit is Option.Some(v) { return v }
+    }
+    if row >= wb.sheets[i].dense_rows { return "" }
+    let start = wb.sheets[i].dense_row_off[row].to_u64()
+    let end = if row + 1 < wb.sheets[i].dense_rows {
+        wb.sheets[i].dense_row_off[row + 1].to_u64()
+    } else {
+        wb.sheets[i].dense_cells.len()
+    }
+    if col >= end - start { return "" }
+    let packed = wb.sheets[i].dense_cells[start + col]
+    let len = packed & 4294967295
+    if len == 0 { return "" }
+    if len == 4294967295 {
+        return wb.sheets[i].dense_quoted[packed >> 32].clone()
+    }
+    let off = packed >> 32
+    wb.sheets[i].dense_text[off..off + len].clone()
+}
+
+/// (columns, rows) covering all non-empty cells of a sheet; (0, 0) if none.
+pub fn Workbook.sheet_dims(wb: Workbook, sheet: str) -> (u64, u64) {
+    let idx = wb.sheet_index(sheet)
+    if idx is Option.None { return (0, 0) }
+    let i = idx ?? 0
+    if wb.sheets[i].cells.len() == 0 {
+        return (wb.sheets[i].dense_dims_cols, wb.sheets[i].dense_dims_rows)
+    }
+    let cols: u64 = 0
+    let rows: u64 = 0
+    for key in wb.sheets[i].cells.keys_view() {
+        let rc = parse_addr(key) ?? continue
+        // Empty values are tombstones over dense cells, not content.
+        if (wb.sheets[i].cells.lookup(key) ?? "").is_empty() { continue }
+        if rc.0 + 1 > cols { cols = rc.0 + 1 }
+        if rc.1 + 1 > rows { rows = rc.1 + 1 }
+    }
+    if wb.sheets[i].dense_rows > 0 {
+        // Edits may have cleared the dense block's edge cells; rescan
+        // the block exactly (only paid when a dense sheet was edited).
+        for r in 0..wb.sheets[i].dense_rows {
+            let start = wb.sheets[i].dense_row_off[r].to_u64()
+            let end = if r + 1 < wb.sheets[i].dense_rows {
+                wb.sheets[i].dense_row_off[r + 1].to_u64()
+            } else {
+                wb.sheets[i].dense_cells.len()
+            }
+            for c in 0..end - start {
+                if wb.sheets[i].dense_cells[start + c] & 4294967295 == 0 { continue }
+                if wb.sheets[i].cells.contains(addr_name(c, r)) { continue }
+                if c + 1 > cols { cols = c + 1 }
+                if r + 1 > rows { rows = r + 1 }
+            }
+        }
+    }
+    (cols, rows)
+}
+
+// ---------- addresses ----------
+
+/// 0-based column -> letters: 0 -> "A", 25 -> "Z", 26 -> "AA".
+pub fn col_name(col: u64) -> str {
+    if col < 26 {
+        return "ABCDEFGHIJKLMNOPQRSTUVWXYZ"[col..col + 1].clone()
+    }
+    let n = col + 1
+    let rev: Vec<u8> = []
+    while n > 0 {
+        let r = (n - 1) % 26
+        rev.push((65 + r).to_u8())
+        n = (n - 1) / 26
+    }
+    let b = std.bytes.Bytes.new()
+    let i = rev.len()
+    while i > 0 {
+        i = i - 1
+        b.push_byte(rev[i])
+    }
+    b.to_str() ?? ""
+}
+
+/// (0-based col, 0-based row) -> "B12".
+pub fn addr_name(col: u64, row: u64) -> str {
+    let s = col_name(col)
+    std.text.push_u64(mut s, row + 1)
+    s
+}
+
+/// Parse "B12" / "$B$12" (case-insensitive) -> (0-based col, 0-based row).
+/// Enforces Excel coordinate limits (max col XFD = 16,384, max row = 1,048,576)
+/// to prevent integer overflow and coordinate-amplification DoS.
+pub fn parse_addr(addr: str) -> (u64, u64) fails { SheetError } {
+    let s = addr.trim()
+    if s.len() < 2 || s.len() > 14 {
+        fail SheetError.BadAddress { addr: addr.clone() }
+    }
+    let i: u64 = 0
+    if i < s.len() && s.byte(i) == 36u8 { i = i + 1 }
+    let col: u64 = 0
+    let letters: u64 = 0
+    while i < s.len() && is_alpha(s.byte(i)) {
+        letters = letters + 1
+        if letters > 3 { fail SheetError.BadAddress { addr: addr.clone() } }
+        col = col * 26 + (upper_byte(s.byte(i)) - 64u8).to_u64()
+        i = i + 1
+    }
+    if i < s.len() && s.byte(i) == 36u8 { i = i + 1 }
+    let row: u64 = 0
+    let digits: u64 = 0
+    while i < s.len() && is_digit(s.byte(i)) {
+        digits = digits + 1
+        if digits > 7 { fail SheetError.BadAddress { addr: addr.clone() } }
+        row = row * 10 + (s.byte(i) - 48u8).to_u64()
+        i = i + 1
+    }
+    if letters == 0 || digits == 0 || i != s.len() || row == 0 || col == 0 || col > 16384 || row > 1048576 {
+        fail SheetError.BadAddress { addr: addr.clone() }
+    }
+    (col - 1, row - 1)
+}
+
+// ---------- value helpers ----------
+
+pub fn Value.is_err(v: Value) -> bool {
+    v is Value.Err { .. }
+}
+
+/// Display text: numbers without a trailing ".0", TRUE/FALSE, error codes.
+pub fn value_to_text(v: Value) -> str {
+    match v {
+        Value.Empty => "",
+        Value.Num { v: n } => num_to_text(n),
+        Value.Text { v: t } => t.clone(),
+        Value.Bool { v: b } => if b { "TRUE" } else { "FALSE" },
+        Value.Err { code } => code.clone(),
+    }
+}
+
+pub fn is_finite_f64(n: f64) -> bool {
+    n == n && n <= 1.7976931348623157e308 && n >= -1.7976931348623157e308
+}
+
+pub fn num_to_text(n: f64) -> str {
+    if !is_finite_f64(n) { return "#NUM!" }
+    if n == n.floor() && n.abs() < 9007199254740992.0 {
+        let s: str = ""
+        std.text.push_i64(mut s, n.to_i64())
+        return s
+    }
+    "$n"
+}
+
+/// Numeric coercion for arithmetic: Empty -> 0, Bool -> 1/0,
+/// numeric text parses, other text / errors yield .None.
+pub fn value_to_num(v: Value) -> Option<f64> {
+    match v {
+        Value.Empty => Option.Some(0.0),
+        Value.Num { v: n } => Option.Some(n),
+        Value.Bool { v: b } => Option.Some(if b { 1.0 } else { 0.0 }),
+        Value.Text { v: t } => {
+            let n = std.num.parse_f64(t.trim()) ?? return Option.None
+            Option.Some(n)
+        },
+        Value.Err { .. } => Option.None,
+    }
+}
+
+/// Truthiness for IF: Bool as-is, number != 0, "TRUE"/"FALSE" text.
+pub fn value_to_bool(v: Value) -> Option<bool> {
+    match v {
+        Value.Bool { v: b } => Option.Some(b),
+        Value.Num { v: n } => Option.Some(n != 0.0),
+        Value.Empty => Option.Some(false),
+        Value.Text { v: t } => {
+            let u = t.trim()
+            if eq_ignore_case(u, "TRUE") { Option.Some(true) }
+            else if eq_ignore_case(u, "FALSE") { Option.Some(false) }
+            else { Option.None }
+        },
+        Value.Err { .. } => Option.None,
+    }
+}
+
+/// Literal (non-formula) cell input -> value: number, TRUE/FALSE, else text.
+pub fn literal_value(raw: str) -> Value {
+    let t = raw.trim()
+    if t.is_empty() { return Value.Empty }
+    // Numbers are the hot case: try parse before the TRUE/FALSE checks.
+    let c = t.byte(0)
+    if is_digit(c) || c == 45u8 || c == 43u8 || c == 46u8 {
+        let n = std.num.parse_f64(t) ?? return Value.Text { v: raw.clone() }
+        return Value.Num { v: n }
+    }
+    if eq_ignore_case(t, "TRUE") { return Value.Bool { v: true } }
+    if eq_ignore_case(t, "FALSE") { return Value.Bool { v: false } }
+    let n = std.num.parse_f64(t) ?? return Value.Text { v: raw.clone() }
+    Value.Num { v: n }
+}
+
+// ---------- small text helpers (ASCII case folding, UTF-8 safe) ----------
+
+pub fn upper(s: str) -> str {
+    // Fast path: already upper-case (function names, sheet names) is one
+    // clone instead of a Bytes buffer + conversion.
+    let needs = false
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c >= 97u8 && c <= 122u8 { needs = true; break }
+    }
+    if !needs { return s.clone() }
+    let b = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        b.push_byte(upper_byte(s.byte(i)))
+    }
+    b.to_str() ?? s.clone()
+}
+
+/// ASCII case-insensitive equality, no allocation.
+pub fn eq_ignore_case(a: str, b: str) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if upper_byte(a.byte(i)) != upper_byte(b.byte(i)) { return false }
+    }
+    true
+}
+
+/// ASCII case-insensitive ordering (-1/0/1), no allocation. Matches
+/// comparing upper(a) with upper(b) byte-wise.
+pub fn cmp_ignore_case(a: str, b: str) -> i64 {
+    let n = std.num.min(a.len(), b.len())
+    for i in 0..n {
+        let x = upper_byte(a.byte(i))
+        let y = upper_byte(b.byte(i))
+        if x != y { return if x < y { 0 - 1 } else { 1 } }
+    }
+    if a.len() == b.len() { 0 } else if a.len() < b.len() { 0 - 1 } else { 1 }
+}
+
+fn upper_byte(c: u8) -> u8 {
+    if c >= 97u8 && c <= 122u8 { c - 32u8 } else { c }
+}
+
+fn is_alpha(c: u8) -> bool {
+    (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8)
+}
+
+fn is_digit(c: u8) -> bool {
+    c >= 48u8 && c <= 57u8
+}

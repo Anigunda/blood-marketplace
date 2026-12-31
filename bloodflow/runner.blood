@@ -1,0 +1,1193 @@
+namespace bloodflow
+
+pub fn shell_escape(s: str) -> str {
+    s.replace("'", "'\\''")
+}
+
+pub fn run_capture(argv: Vec<str>) -> (bool, str, str) needs { std.sys.Process } {
+    let cmd = std.sys.command(if argv.len() == 0 { "" } else { argv[0].clone() })
+    for k in 1..argv.len() { std.sys.arg(mut cmd, argv[k].clone()) }
+    try {
+        let out = std.sys.Process.run(cmd)?
+        (true, out.stdout.clone(), out.stderr.clone())
+    } catch {
+        std.sys.IoError { .. } => (false, "", "process io failed"),
+        std.sys.Nonzero { .. } => (false, "", "process exited nonzero"),
+    }
+}
+
+pub fn env_flag(name: str) -> bool needs { std.sys.Env } {
+    match std.sys.Env.var(name) {
+        .Some(v) => v == "1" || v == "true" || v == "yes",
+        .None => false,
+    }
+}
+
+pub fn data_dir() -> str needs { std.sys.Env } {
+    match std.sys.Env.var("BLOODFLOW_DATA_DIR") {
+        .Some(v) => if v.trim().len() > 0 { v.trim().clone() } else { "data" },
+        .None => "data",
+    }
+}
+
+// Jail file paths strictly inside data_dir(): reject absolute paths, "..",
+// backslashes, control/null bytes, dotfiles, and internal vault/history/webhook dirs.
+// Accepts optional leading "data/" prefix for compatibility with existing templates.
+pub fn safe_data_path(raw: str, base_dir: str) -> (bool, str) {
+    let p = raw.trim()
+    if p.len() == 0 { return (false, "empty file path") }
+    for i in 0..p.len() {
+        let c = p.byte(i)
+        if c < 32 || c == 92 { return (false, "invalid character in file path") }
+    }
+    if p.starts_with("/") { return (false, "absolute paths are not allowed in file node") }
+    let rel = p.clone()
+    if rel.starts_with("./") { rel = rel[2..rel.len()].clone() }
+    let prefix = "$base_dir/"
+    if rel.starts_with(prefix) { rel = rel[prefix.len()..rel.len()].clone() }
+    if rel.len() == 0 { return (false, "empty relative file path") }
+    let segs = rel.split("/")
+    for i in 0..segs.len() {
+        if segs[i] == ".." || segs[i] == "." || segs[i].len() == 0 {
+            return (false, "path traversal or invalid segment in file path")
+        }
+        if segs[i].starts_with(".") {
+            return (false, "dotfiles are not allowed in file node")
+        }
+    }
+    let first = ascii_lower(segs[0])
+    if first == "credentials.enc" || first == "credentials.json" || first == "settings.json" || first == "folders.json" || first == "executions.jsonl"
+        || first == "executions.jsonl.old" || first == "webhooks" || first == "workflows" {
+        return (false, "access to internal BloodFlow state path '$first' is forbidden")
+    }
+    (true, "$base_dir/$rel")
+}
+
+// Verify no symlink exists on the target or any ancestor directory up to base_dir.
+pub fn path_has_symlink(path: str, base_dir: str) -> bool needs { std.sys.Process } {
+    let (ok, _out, _err) = run_capture([
+        "sh", "-c",
+        "p=\"$$1\"; base=\"$$2\"; [ -L \"$$base\" ] && exit 1; while [ \"$$p\" != \"$$base\" ] && [ \"$$p\" != \"/\" ] && [ \"$$p\" != \".\" ]; do [ -L \"$$p\" ] && exit 1; p=\"$$(dirname \"$$p\")\"; done; exit 0",
+        "bloodflow-symcheck", path.clone(), base_dir.clone()
+    ])
+    !ok
+}
+
+pub fn redact_url(url: str) -> str {
+    let q = url.find("?") ?? url.len()
+    url[0..q].clone()
+}
+
+pub fn ascii_lower(s: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        b.push_byte(if c >= 65u8 && c <= 90u8 { c + 32u8 } else { c })
+    }
+    b.to_str() ?? s.clone()
+}
+
+// Extract lowercase host (without port/brackets/trailing dot) from http(s):// URL.
+// Uses RFC 3986 authority delimiters (/, ?, #, \) and the LAST '@' in authority.
+pub fn url_host(url: str) -> str {
+    let lower = ascii_lower(url.trim())
+    let start: u64 = if lower.starts_with("https://") { 8 }
+        else if lower.starts_with("http://") { 7 }
+        else { return "" }
+    let rest = lower[start..lower.len()]
+    let end = rest.len()
+    for i in 0..rest.len() {
+        let c = rest.byte(i)
+        if c == 47u8 || c == 63u8 || c == 35u8 || c == 92u8 {
+            end = i
+            break
+        }
+    }
+    let auth = rest[0..end]
+    let last_at: i64 = -1
+    for i in 0..auth.len() {
+        if auth.byte(i) == 64u8 { last_at = i.to_i64() }
+    }
+    let hostport = if last_at >= 0 { auth[last_at.to_u64() + 1..auth.len()] } else { auth }
+    let host = if hostport.starts_with("[") {
+        let close = hostport.find("]") ?? hostport.len()
+        hostport[1..close].clone()
+    } else {
+        let colon = hostport.find(":") ?? hostport.len()
+        hostport[0..colon].clone()
+    }
+    while host.ends_with(".") { host = host[0..host.len() - 1].clone() }
+    host
+}
+
+fn is_all_digits(s: str) -> bool {
+    if s.len() == 0 { return false }
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c < 48u8 || c > 57u8 { return false }
+    }
+    true
+}
+
+fn is_hex_num(s: str) -> bool {
+    if !s.starts_with("0x") || s.len() <= 2 { return false }
+    for i in 2..s.len() {
+        let c = s.byte(i)
+        let ok = (c >= 48u8 && c <= 57u8) || (c >= 97u8 && c <= 102u8)
+        if !ok { return false }
+    }
+    true
+}
+
+pub fn is_private_host(host: str) -> bool {
+    if host.len() == 0 { return true }
+    if host == "localhost" || host.ends_with(".localhost")
+        || host == "metadata.google.internal" || host == "metadata.goog"
+        || host.ends_with(".internal") || host.ends_with(".local")
+        || host == "0.0.0.0" || host == "0" || host == "::1" || host == "::" || host == "::0" {
+        return true
+    }
+    // Block alternate integer/hex/octal IPv4 notations (e.g. 2130706433, 0x7f000001, 0177.0.0.1).
+    if is_all_digits(host) || is_hex_num(host) { return true }
+    // IPv6 literals (must contain ':') — avoids false-positive on domains like fdic.gov.
+    if host.contains(":") {
+        if host.starts_with("::ffff:") || host.starts_with("0:0:0:0:0:0:0:")
+            || host.starts_with("fc") || host.starts_with("fd")
+            || host.starts_with("fe8") || host.starts_with("fe9")
+            || host.starts_with("fea") || host.starts_with("feb") {
+            return true
+        }
+        return false
+    }
+    // Dotted IPv4 / octal / shorthand checks
+    let parts = host.split(".")
+    let all_numeric_parts = parts.len() >= 2 && parts.len() <= 4
+    if all_numeric_parts {
+        for i in 0..parts.len() {
+            if !is_all_digits(parts[i]) && !is_hex_num(parts[i]) {
+                all_numeric_parts = false
+                break
+            }
+        }
+    }
+    if all_numeric_parts {
+        // Reject shorthand (e.g. 127.1), hex octets, or octal leading-zero octets (0177.0.0.1).
+        if parts.len() != 4 { return true }
+        for i in 0..4 {
+            if is_hex_num(parts[i]) || (parts[i].len() > 1 && parts[i].starts_with("0")) { return true }
+        }
+        let a = std.num.parse_u64(parts[0]) ?? 255
+        let b = std.num.parse_u64(parts[1]) ?? 255
+        if a == 0 || a == 10 || a == 127 { return true }
+        if a == 169 && b == 254 { return true }
+        if a == 172 && b >= 16 && b <= 31 { return true }
+        if a == 192 && b == 168 { return true }
+        // CGNAT 100.64.0.0/10 + Alibaba/cloud metadata 100.100.100.200
+        if a == 100 && b >= 64 && b <= 127 { return true }
+    }
+    false
+}
+
+pub fn validate_http_url(url: str, allow_private: bool) -> str {
+    let u = url.trim()
+    if u.len() == 0 { return "missing url" }
+    if u.starts_with("-") { return "url may not start with '-'" }
+    for i in 0..u.len() {
+        if u.byte(i) < 32 { return "control character in url" }
+    }
+    let low = ascii_lower(u)
+    if !low.starts_with("http://") && !low.starts_with("https://") {
+        return "only http:// and https:// URLs are allowed"
+    }
+    let host = url_host(u)
+    if host.len() == 0 { return "url missing host" }
+    if !allow_private && is_private_host(host) {
+        return "blocked private/loopback host \"$host\" (set BLOODFLOW_ALLOW_PRIVATE_NET=1 to allow)"
+    }
+    ""
+}
+
+pub fn is_allowed_env_cred(name: str) -> bool {
+    name.starts_with("BLOODFLOW_CRED_") || name == "OPENAI_API_KEY" || name == "ANTHROPIC_API_KEY" || name == "GEMINI_API_KEY"
+}
+
+// Encrypted vault (AES-256-CBC + PBKDF2 via audited system `openssl`,
+// never Blood's unaudited std.crypto). Passphrase read from env BLOODFLOW_VAULT_KEY.
+// Returns (ok, doc, err) so callers NEVER silently wipe an existing vault on bad key!
+pub fn read_vault_checked() -> (bool, Json, str) needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let dir = data_dir()
+    let enc_path = "$dir/credentials.enc"
+    if std.sys.Fs.exists(enc_path) ?? false {
+        let has_key = match std.sys.Env.var("BLOODFLOW_VAULT_KEY") {
+            .Some(k) => k.len() > 0,
+            .None => false,
+        }
+        if !has_key { return (false, Json.Null, "BLOODFLOW_VAULT_KEY env var is required to unlock existing credentials.enc") }
+        let (ok, stdout, _err) = run_capture(["openssl", "enc", "-d", "-aes-256-cbc", "-pbkdf2", "-iter", "100000", "-salt", "-pass", "env:BLOODFLOW_VAULT_KEY", "-in", enc_path])
+        if !ok { return (false, Json.Null, "failed to decrypt credentials.enc (wrong BLOODFLOW_VAULT_KEY?)") }
+        let (doc, perr) = parse_json_checked(stdout)
+        if perr.len() > 0 { return (false, Json.Null, "decrypted vault is not valid JSON (wrong BLOODFLOW_VAULT_KEY?)") }
+        return (true, doc, "")
+    }
+    let plain_path = "$dir/credentials.json"
+    let text = std.sys.Fs.read_text(plain_path) ?? ""
+    if text.len() == 0 { return (true, Json.Obj { v: [] }, "") }
+    (true, parse_json(text), "")
+}
+
+pub fn read_vault_json() -> Json needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let (ok, doc, _err) = read_vault_checked()
+    if ok { doc } else { Json.Obj { v: [] } }
+}
+
+pub fn write_vault_json(doc: Json) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    let has_key = match std.sys.Env.var("BLOODFLOW_VAULT_KEY") {
+        .Some(k) => k.len() > 0,
+        .None => false,
+    }
+    if !has_key { return "BLOODFLOW_VAULT_KEY env var is required to encrypt credentials" }
+    let dir = data_dir()
+    std.sys.Fs.make_dir_all(dir) ?? ()
+    let ts = std.sys.Clock.now()
+    let tmp = "$dir/.vault_tmp_$ts"
+    let enc_tmp = "$dir/.credentials.enc.tmp.$ts"
+    let enc = "$dir/credentials.enc"
+    let (ok0, _o0, _e0) = run_capture(["sh", "-c", "umask 077 && rm -f \"$$1\" \"$$2\" && : > \"$$1\"", "_", tmp.clone(), enc_tmp.clone()])
+    if !ok0 { return "failed to create temp vault file" }
+    if !write_file_fast(tmp, json_encode(doc)) {
+        let _ = run_capture(["rm", "-f", tmp])
+        return "failed to write temp vault"
+    }
+    let (ok1, _o1, err1) = run_capture(["sh", "-c", "umask 077 && openssl enc -aes-256-cbc -pbkdf2 -iter 100000 -salt -pass env:BLOODFLOW_VAULT_KEY -in \"$$1\" -out \"$$2\" && mv -f \"$$2\" \"$$3\"", "_", tmp.clone(), enc_tmp.clone(), enc.clone()])
+    let _ = write_file_fast(tmp, "")
+    let _ = run_capture(["rm", "-f", tmp, enc_tmp])
+    if !ok1 { return "openssl encryption failed: $err1" }
+    ""
+}
+
+pub fn credential_value(name: str) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    if is_allowed_env_cred(name) || env_flag("BLOODFLOW_ALLOW_ANY_ENV") {
+        let from_env = std.sys.Env.var(name)
+        match from_env {
+            .Some(v) => return v.clone(),
+            .None => {}
+        }
+    }
+    let vault = read_vault_json()
+    let from_vault = json_str(json_get(vault, name), "")
+    if from_vault.len() > 0 { return from_vault }
+    settings_env_value(name)
+}
+
+pub fn is_valid_env_key(k: str) -> bool {
+    if k.len() == 0 || k.len() > 64 { return false }
+    let b0 = k.byte(0)
+    if !((b0 >= 65 && b0 <= 90) || (b0 >= 97 && b0 <= 122) || b0 == 95) { return false }
+    for i in 1..k.len() {
+        let c = k.byte(i)
+        let ok = (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 95
+        if !ok { return false }
+    }
+    true
+}
+
+pub fn is_secret_key(name: str) -> bool {
+    let low = ascii_lower(name)
+    low.contains("key") || low.contains("token") || low.contains("secret") || low.contains("pass") || low.contains("auth") || low.contains("cred")
+}
+
+pub fn mask_secret(v: str) -> str {
+    if v.len() == 0 { return "" }
+    if v.len() <= 6 { return "••••••••" }
+    let head = v[0..2]
+    let tail = v[v.len() - 2..v.len()]
+    "$head••••$tail"
+}
+
+pub fn read_settings_json() -> Json needs { std.sys.Fs, std.sys.Env } {
+    let path = "${data_dir()}/settings.json"
+    let text = std.sys.Fs.read_text(path) ?? ""
+    if text.trim().len() == 0 { return Json.Obj { v: [] } }
+    let (doc, err) = parse_json_checked(text)
+    if err.len() > 0 { return Json.Obj { v: [] } }
+    match doc {
+        Json.Obj { v: _ } => doc,
+        _ => Json.Obj { v: [] },
+    }
+}
+
+pub fn write_settings_json(doc: Json) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    let dir = data_dir()
+    std.sys.Fs.make_dir_all(dir) ?? ()
+    let ts = std.sys.Clock.now()
+    let tmp = "$dir/.settings_$ts.tmp"
+    let dst = "$dir/settings.json"
+    let (ok0, _o0, _e0) = run_capture(["sh", "-c", "umask 077 && rm -f \"$$1\" && : > \"$$1\"", "_", tmp.clone()])
+    if !ok0 { return false }
+    if !write_file_fast(tmp, json_encode(doc)) {
+        let _ = run_capture(["rm", "-f", tmp])
+        return false
+    }
+    let (ok1, _o1, _e1) = run_capture(["sh", "-c", "umask 077 && mv -f \"$$1\" \"$$2\"", "_", tmp.clone(), dst])
+    if !ok1 {
+        let _ = run_capture(["rm", "-f", tmp])
+        return false
+    }
+    true
+}
+
+pub fn setting_bool(key: str, def: bool) -> bool needs { std.sys.Fs, std.sys.Env } {
+    let s = read_settings_json()
+    json_get_bool(s, key, def)
+}
+
+pub fn setting_num(key: str, def: f64) -> f64 needs { std.sys.Fs, std.sys.Env } {
+    let s = read_settings_json()
+    json_get_num(s, key, def)
+}
+
+fn env_entry_value(v: Json) -> str {
+    match v {
+        Json.Str { v: s } => s.clone(),
+        Json.Obj { v: _ } => json_get_str(v, "value", ""),
+        _ => json_str(v, ""),
+    }
+}
+
+fn env_entry_secret(k: str, v: Json) -> bool {
+    match v {
+        Json.Obj { v: _ } => json_get_bool(v, "secret", is_secret_key(k)),
+        _ => is_secret_key(k),
+    }
+}
+
+pub fn settings_env_value(name: str) -> str needs { std.sys.Fs, std.sys.Env } {
+    let s = read_settings_json()
+    let env_obj = json_get(s, "env")
+    env_entry_value(json_get(env_obj, name))
+}
+
+pub fn merge_settings_env_into_vars(wf_vars: Json) -> Json needs { std.sys.Fs, std.sys.Env } {
+    let s = read_settings_json()
+    let env_obj = json_get(s, "env")
+    let env_pairs: Vec<Pair> = []
+    match env_obj {
+        Json.Obj { v } => {
+            for i in 0..v.len() {
+                env_pairs.push(Pair { k: v[i].k.clone(), v: Json.Str { v: env_entry_value(v[i].v) } })
+            }
+        }
+        _ => {}
+    }
+    let out: Vec<Pair> = []
+    match wf_vars {
+        Json.Obj { v } => {
+            for i in 0..v.len() {
+                if v[i].k != "env" { out.push(Pair { k: v[i].k.clone(), v: json_clone(v[i].v) }) }
+            }
+        }
+        _ => {}
+    }
+    out.push(Pair { k: "env", v: Json.Obj { v: env_pairs } })
+    Json.Obj { v: out }
+}
+
+pub fn trio_bin_ready(name: str, env_var: str) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let bin = resolve_trio_bin(name, env_var)
+    if is_regular_nonempty_file(bin) { return true }
+    let (ok, _o, _e) = run_capture(["sh", "-c", "command -v \"$$1\" >/dev/null 2>&1", "_", bin])
+    ok
+}
+
+pub fn public_settings_json(auth_required: bool) -> Json needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let s = read_settings_json()
+    let env_list: Vec<Json> = []
+    match json_get(s, "env") {
+        Json.Obj { v } => {
+            for i in 0..v.len() {
+                let k = v[i].k.clone()
+                let raw = env_entry_value(v[i].v)
+                let sec = env_entry_secret(k, v[i].v)
+                env_list.push(Json.Obj { v: [
+                    Pair { k: "key", v: Json.Str { v: k } },
+                    Pair { k: "value", v: Json.Str { v: if sec { mask_secret(raw) } else { raw } } },
+                    Pair { k: "secret", v: Json.Bool { v: sec } },
+                ] })
+            }
+        }
+        _ => {}
+    }
+    let dir = data_dir()
+    let vault_enc = std.sys.Fs.exists("$dir/credentials.enc") ?? false
+    let sys_obj = Json.Obj { v: [
+        Pair { k: "version", v: Json.Str { v: "0.4.0" } },
+        Pair { k: "dataDir", v: Json.Str { v: dir } },
+        Pair { k: "authRequired", v: Json.Bool { v: auth_required } },
+        Pair { k: "allowExec", v: Json.Bool { v: env_flag("BLOODFLOW_ALLOW_EXEC") } },
+        Pair { k: "allowPrivateNetEnv", v: Json.Bool { v: env_flag("BLOODFLOW_ALLOW_PRIVATE_NET") } },
+        Pair { k: "vaultEncrypted", v: Json.Bool { v: vault_enc } },
+        Pair { k: "bloodframeReady", v: Json.Bool { v: trio_bin_ready("bloodframe", "BLOODFRAME_BIN") } },
+        Pair { k: "bloodsheetReady", v: Json.Bool { v: trio_bin_ready("bloodsheet", "BLOODSHEET_BIN") } },
+    ] }
+    Json.Obj { v: [
+        Pair { k: "allowPrivateNet", v: Json.Bool { v: json_get_bool(s, "allowPrivateNet", false) } },
+        Pair { k: "defaultTimeoutMs", v: Json.Num { v: json_get_num(s, "defaultTimeoutMs", 30000.0) } },
+        Pair { k: "hostLabel", v: Json.Str { v: json_get_str(s, "hostLabel", "Local Edge Node") } },
+        Pair { k: "webhookBaseUrl", v: Json.Str { v: json_get_str(s, "webhookBaseUrl", "http://127.0.0.1:5678") } },
+        Pair { k: "env", v: Json.Arr { v: env_list } },
+        Pair { k: "system", v: sys_obj },
+    ] }
+}
+
+pub fn update_settings_from_json(patch: Json) -> (bool, str) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    match patch {
+        Json.Obj { v: _ } => {}
+        _ => return (false, "settings payload must be a JSON object"),
+    }
+    let cur = read_settings_json()
+    let allow_priv = if json_has(patch, "allowPrivateNet") { json_get_bool(patch, "allowPrivateNet", false) } else { json_get_bool(cur, "allowPrivateNet", false) }
+    let raw_to = if json_has(patch, "defaultTimeoutMs") { json_get_num(patch, "defaultTimeoutMs", 30000.0) } else { json_get_num(cur, "defaultTimeoutMs", 30000.0) }
+    let timeout_ms = if raw_to < 1000.0 { 1000.0 } else if raw_to > 300000.0 { 300000.0 } else { raw_to }
+    let host_label = if json_has(patch, "hostLabel") { json_get_str(patch, "hostLabel", "Local Edge Node").trim().clone() } else { json_get_str(cur, "hostLabel", "Local Edge Node") }
+    let wh_base = if json_has(patch, "webhookBaseUrl") { json_get_str(patch, "webhookBaseUrl", "http://127.0.0.1:5678").trim().clone() } else { json_get_str(cur, "webhookBaseUrl", "http://127.0.0.1:5678") }
+
+    let cur_env = json_get(cur, "env")
+    let next_env: Vec<Pair> = []
+    if json_has(patch, "env") {
+        match json_get(patch, "env") {
+            Json.Arr { v } => {
+                for i in 0..v.len() {
+                    let k = json_get_str(v[i], "key", "").trim().clone()
+                    if !is_valid_env_key(k) { return (false, "invalid env variable name \"$k\" (use letters, digits, _)") }
+                    let sec = json_get_bool(v[i], "secret", is_secret_key(k))
+                    let keep = json_get_bool(v[i], "keepSecret", false)
+                    let val = json_get_str(v[i], "value", "")
+                    let final_val = if keep || val == "__KEEP__" { env_entry_value(json_get(cur_env, k)) } else { val }
+                    next_env.push(Pair { k: k, v: Json.Obj { v: [
+                        Pair { k: "value", v: Json.Str { v: final_val } },
+                        Pair { k: "secret", v: Json.Bool { v: sec } },
+                    ] } })
+                }
+            }
+            _ => return (false, "settings.env must be an array of {key, value, secret}"),
+        }
+    } else {
+        match cur_env {
+            Json.Obj { v } => {
+                for i in 0..v.len() { next_env.push(Pair { k: v[i].k.clone(), v: json_clone(v[i].v) }) }
+            }
+            _ => {}
+        }
+    }
+
+    let doc = Json.Obj { v: [
+        Pair { k: "allowPrivateNet", v: Json.Bool { v: allow_priv } },
+        Pair { k: "defaultTimeoutMs", v: Json.Num { v: timeout_ms } },
+        Pair { k: "hostLabel", v: Json.Str { v: host_label } },
+        Pair { k: "webhookBaseUrl", v: Json.Str { v: wh_base } },
+        Pair { k: "env", v: Json.Obj { v: next_env } },
+    ] }
+    if !write_settings_json(doc) { return (false, "failed to save data/settings.json") }
+    (true, "")
+}
+
+pub fn curl_quote(s: str) -> str {
+    let clean = s.replace("\r", "").replace("\n", "")
+    clean.replace("\\", "\\\\").replace("\"", "\\\"")
+}
+
+// Run curl with headers passed via a 0600 temp config file (-K) so secrets
+// never appear in /proc/<pid>/cmdline or ps output.
+pub fn run_curl_safe(args: Vec<str>, headers: Vec<str>) -> (bool, str, str) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+    let dir = data_dir()
+    let cfg = "$dir/.curl_${std.sys.Clock.now()}"
+    let argv: Vec<str> = ["curl", "-sS", "-L", "--proto", "=http,https", "--proto-redir", "=http,https", "--max-redirs", "3"]
+    let use_cfg = headers.len() > 0
+    if use_cfg {
+        std.sys.Fs.make_dir_all(dir) ?? ()
+        let (ok0, _o0, _e0) = run_capture(["sh", "-c", "umask 077 && : > \"$$1\"", "_", cfg.clone()])
+        if !ok0 { return (false, "", "failed to create curl config") }
+        let body = ""
+        for i in 0..headers.len() {
+            body.push("header = \"${curl_quote(headers[i])}\"\n")
+        }
+        if !write_file_fast(cfg, body) {
+            let _ = run_capture(["rm", "-f", cfg])
+            return (false, "", "failed to write curl config")
+        }
+        argv.push("-K")
+        argv.push(cfg.clone())
+    }
+    for i in 0..args.len() { argv.push(args[i].clone()) }
+    let res = run_capture(argv)
+    if use_cfg {
+        let _ = write_file_fast(cfg, "")
+        let _ = run_capture(["rm", "-f", cfg])
+    }
+    res
+}
+
+pub fn execute_io(node: Node, input: Json, vars: Json) -> NodeOutcome needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, bloodflow.Libc } {
+    let p = node.params
+    if node.kind == "delay" {
+        let raw_ms = json_get_num(p, "ms", json_get_num(p, "seconds", 1.0) * 1000.0)
+        let clamped_ms: i64 = if raw_ms < 0.0 { 0 } else if raw_ms > 60000.0 { 60000 } else { raw_ms.to_i64() }
+        std.time.sleep(std.time.millis(clamped_ms))
+        return outcome_ok(json_clone(input))
+    }
+    if node.kind == "file" {
+        let op = json_get_str(p, "operation", "read")
+        let raw_path = substitute(json_get_str(p, "path", "data/output.json"), input, vars)
+        let base = data_dir()
+        let (ok_path, path) = safe_data_path(raw_path, base)
+        if !ok_path { return outcome_err("file node rejected path: $path") }
+        if path_has_symlink(path, base) { return outcome_err("file node rejected symlink path: $path") }
+        if op == "write" {
+            let content = json_get_str(p, "content", "")
+            let fmt = infer_data_fmt(path, json_get_str(p, "format", ""))
+            let body = if content.len() > 0 {
+                substitute(content, input, vars)
+            } else if fmt == "jsonl" {
+                let buf = ""
+                match input {
+                    Json.Arr { v } => {
+                        for i in 0..v.len() { encode_into(mut buf, v[i]); buf.push("\n") }
+                    }
+                    _ => { encode_into(mut buf, input); buf.push("\n") }
+                }
+                buf
+            } else if fmt == "csv" {
+                match input {
+                    Json.Arr { v } => json_to_csv_slice(v),
+                    _ => json_get_str(input, "text", json_encode(input)),
+                }
+            } else { json_encode(input) }
+            if !write_file_fast(path, body) {
+                let dir = parent_dir(path)
+                if dir.len() > 0 { std.sys.Fs.make_dir_all(dir) ?? () }
+                if !write_file_fast(path, body) { return outcome_err("file write failed: $path") }
+            }
+            return outcome_ok_owned(Json.Obj { v: [Pair { k: "path", v: Json.Str { v: path.clone() } }, Pair { k: "bytes", v: Json.Num { v: body.len().to_f64() } }] })
+        }
+        let text = std.sys.Fs.read_text(path) ?? ""
+        if text.len() == 0 && !(std.sys.Fs.exists(path) ?? false) { return outcome_err("file not found: $path") }
+        let fmt = infer_data_fmt(path, json_get_str(p, "format", ""))
+        if fmt == "jsonl" { return outcome_ok_owned(Json.Arr { v: parse_jsonl_chunk(move text) }) }
+        if fmt == "json" { return outcome_ok_owned(parse_json_owned(move text)) }
+        if fmt == "csv" { return outcome_ok_owned(csv_to_json(text)) }
+        return outcome_ok_owned(Json.Obj { v: [Pair { k: "text", v: Json.Str { v: move text } }] })
+    }
+    if node.kind == "http" {
+        return http_node(node, input, vars)
+    }
+    if node.kind == "ai" {
+        return ai_node(node, input, vars)
+    }
+    if node.kind == "mcp" {
+        return mcp_node(node, input, vars)
+    }
+    if node.kind == "bloodframe" {
+        return bloodframe_node(node, input, vars)
+    }
+    if node.kind == "bloodsheet" {
+        return bloodsheet_node(node, input, vars)
+    }
+    if node.kind == "vutv" {
+        return vutv_node(node, input, vars)
+    }
+    if node.kind == "code" {
+        let lang = json_get_str(p, "language", "expression")
+        if lang == "shell" {
+            if !env_flag("BLOODFLOW_ALLOW_EXEC") {
+                return outcome_err("shell code node disabled by default (set BLOODFLOW_ALLOW_EXEC=1 to opt in)")
+            }
+            // Never interpolate untrusted input into the shell command string.
+            // Pass input & vars safely as positional JSON arguments ($1, $2).
+            let cmd = json_get_str(p, "code", "")
+            let (ok, stdout, stderr) = run_capture(["sh", "-c", cmd, "bloodflow-code", json_encode(input), json_encode(vars)])
+            if !ok { return outcome_err("shell failed: $stderr") }
+            return outcome_ok(Json.Obj { v: [Pair { k: "stdout", v: Json.Str { v: stdout } }, Pair { k: "stderr", v: Json.Str { v: stderr } }] })
+        }
+        return execute_pure(node, input, vars)
+    }
+    execute_pure(node, input, vars)
+}
+
+pub fn parent_dir(path: str) -> str {
+    let last: i64 = -1
+    for i in 0..path.len() {
+        if path.byte(i) == 47 { last = i.to_i64() }
+    }
+    if last <= 0 { "" } else { path[0..last.to_u64()] }
+}
+
+fn is_regular_nonempty_file(path: str) -> bool needs { std.sys.Fs } {
+    let opened = try std.sys.Fs.open(path, std.sys.OpenHow.Read)
+    match opened {
+        .Ok(fd) => {
+            let buf = std.bytes.Bytes.new()
+            let n = std.sys.Fs.read_some_max(fd, mut buf, 4) ?? 0
+            let _ = try std.sys.Fs.close(move fd)
+            n > 0
+        }
+        .Err(_) => false
+    }
+}
+
+// Resolve sibling native Blood binaries (bloodframe / bloodsheet) for edge/Pi/desktop bundles
+// without requiring arbitrary shell execution.
+fn resolve_trio_bin(name: str, env_var: str) -> str needs { std.sys.Fs, std.sys.Env } {
+    match std.sys.Env.var(env_var) {
+        .Some(v) => { if v.trim().len() > 0 { return v.trim().clone() } }
+        .None => {}
+    }
+    let c0 = "./$name"
+    if is_regular_nonempty_file(c0) { return c0 }
+    let c1 = "./$name/$name"
+    if is_regular_nonempty_file(c1) { return c1 }
+    let c2 = "../$name/$name"
+    if is_regular_nonempty_file(c2) { return c2 }
+    let c3 = "/usr/local/bin/$name"
+    if is_regular_nonempty_file(c3) { return c3 }
+    name.clone()
+}
+
+pub fn bloodframe_node(node: Node, input: Json, vars: Json) -> NodeOutcome needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+    let p = node.params
+    let base = data_dir()
+    let raw_in = substitute(json_get_str(p, "path", ""), input, vars).trim().clone()
+    let pipeline = substitute(json_get_str(p, "pipeline", ""), input, vars).trim().clone()
+    let raw_out = substitute(json_get_str(p, "output", ""), input, vars).trim().clone()
+    let raw_fmt = ascii_lower(json_get_str(p, "format", "auto").trim())
+    let fmt = if raw_fmt == "json" || raw_fmt == "csv" { raw_fmt } else { "auto" }
+    let delim = json_get_str(p, "delimiter", "").trim().clone()
+
+    let tmp_in = ""
+    let in_path = ""
+    if raw_in.len() > 0 {
+        let (ok_in, jpath) = safe_data_path(raw_in, base)
+        if !ok_in { return outcome_err("bloodframe rejected input path: $jpath") }
+        if path_has_symlink(jpath, base) { return outcome_err("bloodframe rejected symlink path: $jpath") }
+        in_path = jpath
+    } else {
+        // Inherit path from upstream file/bloodframe node if present; otherwise stage upstream data safely.
+        let prev_path = json_get_str(input, "path", "").trim().clone()
+        if prev_path.len() > 0 {
+            let (ok_p, jp) = safe_data_path(prev_path, base)
+            if ok_p && !path_has_symlink(jp, base) && (std.sys.Fs.exists(jp) ?? false) {
+                in_path = jp
+            }
+        }
+        if in_path.len() == 0 {
+            std.sys.Fs.make_dir_all(base) ?? ()
+            let ts = std.sys.Clock.now()
+            let csv_text = json_get_str(input, "text", json_get_str(input, "data", ""))
+            if csv_text.len() > 0 {
+                tmp_in = "$base/.bf_stage_$ts.csv"
+                if !write_file_fast(tmp_in, csv_text) { return outcome_err("bloodframe failed to stage CSV input") }
+            } else {
+                tmp_in = "$base/.bf_stage_$ts.json"
+                if !write_file_fast(tmp_in, json_encode(input)) { return outcome_err("bloodframe failed to stage JSON input") }
+            }
+            in_path = tmp_in.clone()
+        }
+    }
+
+    let out_path = ""
+    if raw_out.len() > 0 {
+        let (ok_out, jout) = safe_data_path(raw_out, base)
+        if !ok_out {
+            if tmp_in.len() > 0 { let _ = run_capture(["rm", "-f", tmp_in]) }
+            return outcome_err("bloodframe rejected output path: $jout")
+        }
+        if path_has_symlink(jout, base) {
+            if tmp_in.len() > 0 { let _ = run_capture(["rm", "-f", tmp_in]) }
+            return outcome_err("bloodframe rejected symlink output: $jout")
+        }
+        let odir = parent_dir(jout)
+        if odir.len() > 0 { std.sys.Fs.make_dir_all(odir) ?? () }
+        out_path = jout
+    }
+
+    let bin = resolve_trio_bin("bloodframe", "BLOODFRAME_BIN")
+    let argv: Vec<str> = [bin]
+    if pipeline.len() > 0 {
+        argv.push("run")
+        argv.push(in_path.clone())
+        argv.push(pipeline.clone())
+    } else {
+        argv.push("clean")
+        argv.push(in_path.clone())
+    }
+    if delim.len() > 0 {
+        argv.push("-d")
+        argv.push(delim.clone())
+    }
+    if out_path.len() > 0 {
+        let write_json = fmt == "json" || (fmt == "auto" && ascii_lower(out_path).ends_with(".json"))
+        if write_json { argv.push("--json") }
+        else { argv.push("--csv") }
+        argv.push("-o")
+        argv.push(out_path.clone())
+    } else if fmt == "csv" {
+        argv.push("--csv")
+    } else {
+        argv.push("--json")
+    }
+
+    let (ok, stdout, stderr) = run_capture(argv)
+    if tmp_in.len() > 0 { let _ = run_capture(["rm", "-f", tmp_in]) }
+    if !ok {
+        let msg = if stderr.trim().len() > 0 { stderr.trim().clone() } else { stdout.trim().clone() }
+        return outcome_err("bloodframe failed: $msg")
+    }
+    if out_path.len() > 0 {
+        return outcome_ok_owned(Json.Obj { v: [
+            Pair { k: "path", v: Json.Str { v: out_path } },
+            Pair { k: "engine", v: Json.Str { v: "bloodframe" } },
+            Pair { k: "pipeline", v: Json.Str { v: pipeline } },
+        ] })
+    }
+    if fmt == "csv" {
+        return outcome_ok_owned(Json.Obj { v: [Pair { k: "text", v: Json.Str { v: move stdout } }] })
+    }
+    let (parsed, perr) = parse_json_checked(stdout)
+    if perr.len() == 0 {
+        return outcome_ok_owned(move parsed)
+    }
+    outcome_ok_owned(Json.Obj { v: [Pair { k: "text", v: Json.Str { v: move stdout } }] })
+}
+
+pub fn bloodsheet_node(node: Node, input: Json, vars: Json) -> NodeOutcome needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+    let p = node.params
+    let base = data_dir()
+    let op = ascii_lower(json_get_str(p, "operation", "eval").trim())
+    if op != "eval" && op != "export-xlsx" {
+        return outcome_err("bloodsheet unsupported operation \"$op\" (use eval or export-xlsx)")
+    }
+    let raw_in = substitute(json_get_str(p, "path", ""), input, vars).trim().clone()
+    if raw_in.len() == 0 { raw_in = json_get_str(input, "path", "").trim().clone() }
+    if raw_in.len() == 0 { return outcome_err("bloodsheet requires input CSV path (or upstream file/bloodframe path)") }
+    let (ok_in, in_path) = safe_data_path(raw_in, base)
+    if !ok_in { return outcome_err("bloodsheet rejected input path: $in_path") }
+    if path_has_symlink(in_path, base) { return outcome_err("bloodsheet rejected symlink path: $in_path") }
+
+    let raw_out = substitute(json_get_str(p, "output", ""), input, vars).trim().clone()
+    let out_path = ""
+    if raw_out.len() > 0 {
+        let (ok_out, jout) = safe_data_path(raw_out, base)
+        if !ok_out { return outcome_err("bloodsheet rejected output path: $jout") }
+        if path_has_symlink(jout, base) { return outcome_err("bloodsheet rejected symlink output: $jout") }
+        let odir = parent_dir(jout)
+        if odir.len() > 0 { std.sys.Fs.make_dir_all(odir) ?? () }
+        out_path = jout
+    } else if op == "export-xlsx" {
+        return outcome_err("bloodsheet export-xlsx requires output path (e.g. data/report.xlsx)")
+    }
+
+    let bin = resolve_trio_bin("bloodsheet", "BLOODSHEET_BIN")
+    let argv: Vec<str> = [bin]
+    if op == "export-xlsx" {
+        argv.push("export-xlsx")
+        argv.push(in_path.clone())
+        argv.push(out_path.clone())
+    } else {
+        argv.push("eval")
+        argv.push(in_path.clone())
+        if out_path.len() > 0 {
+            argv.push("-o")
+            argv.push(out_path.clone())
+        }
+    }
+    let (ok, stdout, stderr) = run_capture(argv)
+    if !ok {
+        let msg = if stderr.trim().len() > 0 { stderr.trim().clone() } else { stdout.trim().clone() }
+        return outcome_err("bloodsheet failed: $msg")
+    }
+    if out_path.len() > 0 {
+        return outcome_ok_owned(Json.Obj { v: [
+            Pair { k: "path", v: Json.Str { v: out_path } },
+            Pair { k: "operation", v: Json.Str { v: op } },
+            Pair { k: "engine", v: Json.Str { v: "bloodsheet" } },
+        ] })
+    }
+    outcome_ok_owned(Json.Obj { v: [Pair { k: "text", v: Json.Str { v: move stdout } }] })
+}
+
+pub fn http_node(node: Node, input: Json, vars: Json) -> NodeOutcome needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    let p = node.params
+    let method = json_get_str(p, "method", "GET")
+    if method != "GET" && method != "POST" && method != "PUT" && method != "PATCH" && method != "DELETE" && method != "HEAD" {
+        return outcome_err("http node unsupported method: $method")
+    }
+    let url = substitute(json_get_str(p, "url", ""), input, vars)
+    let allow_priv = env_flag("BLOODFLOW_ALLOW_PRIVATE_NET") || setting_bool("allowPrivateNet", false)
+    let uerr = validate_http_url(url, allow_priv)
+    if uerr.len() > 0 { return outcome_err("http node invalid url: $uerr") }
+    let hdrs: Vec<str> = []
+    let has_ct = false
+    let headers = json_get(p, "headers")
+    match headers {
+        Json.Obj { v } => {
+            for i in 0..v.len() {
+                if ascii_lower(v[i].k.trim()) == "content-type" { has_ct = true }
+                hdrs.push("${v[i].k}: ${substitute(json_str(v[i].v, ""), input, vars)}")
+            }
+        }
+        _ => {}
+    }
+    let cred = json_get_str(p, "credential", "")
+    if cred.len() > 0 {
+        let token = credential_value(cred)
+        if token.len() > 0 {
+            hdrs.push("Authorization: Bearer $token")
+        }
+    }
+    let raw_ms = setting_num("defaultTimeoutMs", 30000.0)
+    let to_sec: u64 = if raw_ms < 1000.0 { 1 } else if raw_ms > 300000.0 { 300 } else { (raw_ms / 1000.0).to_u64() }
+    let args: Vec<str> = ["-m", "$to_sec", "-X", method.clone(), "-w", "\n__STATUS__:%{http_code}"]
+    let body = json_get(p, "body")
+    if method != "GET" && method != "HEAD" {
+        let body_text = match body {
+            Json.Str { v } => substitute(v, input, vars),
+            Json.Null => json_encode(input),
+            _ => json_encode(body),
+        }
+        if !has_ct { hdrs.push("Content-Type: application/json") }
+        args.push("--data-raw")
+        args.push(body_text)
+    }
+    args.push("--")
+    args.push(url.clone())
+    let (ok, stdout, stderr) = run_curl_safe(args, hdrs)
+    if !ok { return outcome_err("http request failed: $stderr") }
+    let marker = stdout.find("\n__STATUS__:") ?? stdout.len()
+    let response_body = stdout[0..marker].clone()
+    let status_text = if marker + 12 <= stdout.len() { stdout[marker + 12..stdout.len()] } else { "0" }
+    let status = std.num.parse_f64(status_text.trim()) ?? 0.0
+    let parsed = parse_json(response_body)
+    let data = if is_null(parsed) && response_body.len() > 0 { Json.Str { v: response_body.clone() } } else { parsed }
+    if status >= 400.0 {
+        return NodeOutcome { ok: false, output: data, branch: "", error: "http $status from ${redact_url(url)}" }
+    }
+    outcome_ok(Json.Obj { v: [Pair { k: "status", v: Json.Num { v: status } }, Pair { k: "data", v: data }] })
+}
+
+pub fn ai_node(node: Node, input: Json, vars: Json) -> NodeOutcome needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    let p = node.params
+    let base = json_get_str(p, "baseUrl", "https://api.openai.com/v1")
+    let target = "$base/chat/completions"
+    let uerr = validate_http_url(target, env_flag("BLOODFLOW_ALLOW_PRIVATE_NET"))
+    if uerr.len() > 0 { return outcome_err("ai node invalid baseUrl: $uerr") }
+    let model = json_get_str(p, "model", "gpt-4o-mini")
+    let prompt = substitute(json_get_str(p, "prompt", "Summarize the input"), input, vars)
+    let key_name = json_get_str(p, "credential", "OPENAI_API_KEY")
+    let key = credential_value(key_name)
+    if key.len() == 0 { return outcome_err("ai node missing credential $key_name (set env or encrypted vault)") }
+    let payload = Json.Obj { v: [
+        Pair { k: "model", v: Json.Str { v: model.clone() } },
+        Pair { k: "messages", v: Json.Arr { v: [Json.Obj { v: [Pair { k: "role", v: Json.Str { v: "user" } }, Pair { k: "content", v: Json.Str { v: prompt } }] }] } },
+    ] }
+    let hdrs: Vec<str> = ["Content-Type: application/json", "Authorization: Bearer $key"]
+    let args: Vec<str> = ["-m", "60", "-X", "POST", "--data-raw", json_encode(payload), "--", target]
+    let (ok, stdout, stderr) = run_curl_safe(args, hdrs)
+    if !ok { return outcome_err("ai request failed: $stderr") }
+    let resp = parse_json(stdout)
+    let text = json_str(json_path(resp, "choices.0.message.content"), "")
+    if text.len() == 0 {
+        let lim = std.num.min(stdout.len(), 120)
+        return outcome_err("ai response had no content: ${stdout[0..lim]}")
+    }
+    outcome_ok(Json.Obj { v: [Pair { k: "text", v: Json.Str { v: text } }, Pair { k: "model", v: Json.Str { v: model } }] })
+}
+
+pub fn mcp_node(node: Node, input: Json, vars: Json) -> NodeOutcome needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Env } {
+    if !env_flag("BLOODFLOW_ALLOW_EXEC") {
+        return outcome_err("mcp node disabled by default (set BLOODFLOW_ALLOW_EXEC=1 to opt in)")
+    }
+    let p = node.params
+    let command = json_get_str(p, "command", "").trim()
+    let tool = json_get_str(p, "tool", "").trim()
+    if command.len() == 0 || tool.len() == 0 {
+        return outcome_err("mcp node needs params.command and params.tool (stdio MCP server)")
+    }
+    let args = json_get(p, "arguments")
+    let call = Json.Obj { v: [
+        Pair { k: "jsonrpc", v: Json.Str { v: "2.0" } },
+        Pair { k: "id", v: Json.Num { v: 1.0 } },
+        Pair { k: "method", v: Json.Str { v: "tools/call" } },
+        Pair { k: "params", v: Json.Obj { v: [Pair { k: "name", v: Json.Str { v: tool.clone() } }, Pair { k: "arguments", v: if is_null(args) { json_clone(input) } else { args } }] } },
+    ] }
+    // Direct argv execution via exec "$@" with stdin from temp file:
+    // no shell interpolation of command/args, works on both Linux & macOS.
+    let dir = data_dir()
+    std.sys.Fs.make_dir_all(dir) ?? ()
+    let tmp = "$dir/.mcp_${std.sys.Clock.now()}.json"
+    let (ok0, _o0, _e0) = run_capture(["sh", "-c", "umask 077 && rm -f \"$$1\" && : > \"$$1\"", "_", tmp.clone()])
+    if !ok0 { return outcome_err("mcp failed to create private temp file") }
+    let req_line = json_encode(call)
+    req_line.push("\n")
+    if !write_file_fast(tmp, req_line) {
+        let _ = run_capture(["rm", "-f", tmp])
+        return outcome_err("mcp failed to stage request")
+    }
+    let argv: Vec<str> = ["sh", "-c", "in=\"$$1\"; shift; exec \"$$@\" < \"$$in\"", "bloodflow-mcp", tmp.clone()]
+    let parts = command.split(" ")
+    for i in 0..parts.len() {
+        if parts[i].len() > 0 { argv.push(parts[i].clone()) }
+    }
+    match json_get(p, "args") {
+        Json.Arr { v } => {
+            for i in 0..v.len() { argv.push(json_str(v[i], "")) }
+        }
+        _ => {}
+    }
+    let (ok, stdout, stderr) = run_capture(argv)
+    let _ = run_capture(["rm", "-f", tmp])
+    if !ok { return outcome_err("mcp call failed: $stderr") }
+    let resp = parse_json(stdout.trim())
+    if is_null(resp) { return outcome_ok(Json.Obj { v: [Pair { k: "raw", v: Json.Str { v: stdout } }] }) }
+    outcome_ok(resp)
+}
+
+pub fn execute_workflow(wf: Workflow, trigger_input: Json) -> RunResult needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, bloodflow.Libc } {
+    let (validation, order) = validate_with_order(wf)
+    if validation.len() > 0 {
+        return RunResult { status: "error", output: Json.Null, logs: [], error: validation }
+    }
+    let (from_idx, to_idx) = edge_indices(wf)
+    // Streaming constant-memory fast path for large CSV / JSONL / JSON-array file pipelines.
+    let streamed = try_execute_streaming(wf, order, from_idx, to_idx, trigger_input)
+    if streamed is Option.Some(res) { return res }
+
+    let incoming: Vec<u64> = []
+    let rem_uses: Vec<u64> = []
+    let has_error_edge: Vec<bool> = []
+    for i in 0..wf.nodes.len() {
+        incoming.push(0)
+        rem_uses.push(0)
+        has_error_edge.push(false)
+    }
+    for e in 0..wf.edges.len() {
+        if to_idx[e] >= 0 { incoming[to_idx[e].to_u64()] += 1 }
+        if from_idx[e] >= 0 {
+            rem_uses[from_idx[e].to_u64()] += 1
+            if wf.edges[e].port == "error" { has_error_edge[from_idx[e].to_u64()] = true }
+        }
+    }
+    let outputs: Vec<Json> = []
+    let branches: Vec<str> = []
+    let states: Vec<str> = []
+    for i in 0..wf.nodes.len() {
+        outputs.push(Json.Null)
+        branches.push("")
+        states.push("pending")
+    }
+    let eff_vars = merge_settings_env_into_vars(wf.vars)
+    let logs: Vec<LogEntry> = []
+    let last_idx: i64 = -1
+    let failed = false
+    let error_msg = ""
+    for oi in 0..order.len() {
+        let idx = order[oi]
+        let node = wf.nodes[idx]
+        let input = json_clone(trigger_input)
+        let has_input = false
+        let saw_inactive = false
+        for e in 0..wf.edges.len() {
+            if to_idx[e] >= 0 && to_idx[e].to_u64() == idx && from_idx[e] >= 0 {
+                let sidx = from_idx[e].to_u64()
+                let port = wf.edges[e].port
+                let active = false
+                if port == "error" {
+                    // Error port activates ONLY when upstream node errored.
+                    active = states[sidx] == "error"
+                } else {
+                    // Normal/branch port requires upstream success and matching branch.
+                    if states[sidx] == "success" {
+                        if port.len() == 0 || branches[sidx] == port { active = true }
+                    }
+                }
+                if rem_uses[sidx] > 0 { rem_uses[sidx] -= 1 }
+                if !active {
+                    saw_inactive = true
+                    if rem_uses[sidx] == 0 && last_idx != sidx.to_i64() {
+                        outputs[sidx] = Json.Null
+                    }
+                } else if !has_input {
+                    if rem_uses[sidx] == 0 {
+                        // Last consumer: move output directly and free upstream slot immediately.
+                        input = std.mem.replace(mut outputs[sidx], Json.Null)
+                    } else {
+                        input = json_clone(outputs[sidx])
+                    }
+                    has_input = true
+                } else {
+                    input = merge_inputs(move input, outputs[sidx])
+                    if rem_uses[sidx] == 0 { outputs[sidx] = Json.Null }
+                }
+            }
+        }
+        if incoming[idx] > 0 && !has_input {
+            let reason = if saw_inactive { "branch not taken" } else { "no active input" }
+            states[idx] = "skipped"
+            logs.push(LogEntry { node: node.id.clone(), name: node.name.clone(), kind: node.kind.clone(), status: "skipped", message: reason, output: Json.Null })
+            continue
+        }
+        let raw_ret = json_get_num(node.params, "retries", 0.0)
+        let retries: u64 = if raw_ret <= 0.0 { 0 } else if raw_ret > 10.0 { 10 } else { raw_ret.to_u64() }
+        let attempt: u64 = 0
+        let outcome = outcome_err("not run")
+        loop {
+            outcome = execute_io(node, input, eff_vars)
+            if outcome.ok || attempt >= retries { break }
+            attempt += 1
+            std.time.sleep(std.time.millis(200 * attempt.to_i64()))
+        }
+        branches[idx] = outcome.branch.clone()
+        // Release previous terminal output if no downstream nodes still need it.
+        if last_idx >= 0 && rem_uses[last_idx.to_u64()] == 0 {
+            outputs[last_idx.to_u64()] = Json.Null
+        }
+        let log_out = json_preview(outcome.output)
+        if outcome.ok {
+            states[idx] = "success"
+            outputs[idx] = move outcome.output
+            last_idx = idx.to_i64()
+            let msg = if attempt > 0 { "ok after $attempt retries" } else { "ok" }
+            logs.push(LogEntry { node: node.id.clone(), name: node.name.clone(), kind: node.kind.clone(), status: "success", message: msg, output: move log_out })
+        } else {
+            states[idx] = "error"
+            outputs[idx] = move outcome.output
+            last_idx = idx.to_i64()
+            logs.push(LogEntry { node: node.id.clone(), name: node.name.clone(), kind: node.kind.clone(), status: "error", message: outcome.error.clone(), output: move log_out })
+            let handled = has_error_edge[idx] || json_get_bool(node.params, "continueOnError", false)
+            if !handled {
+                failed = true
+                error_msg = outcome.error.clone()
+                break
+            }
+        }
+    }
+    let final_out = if last_idx >= 0 {
+        std.mem.replace(mut outputs[last_idx.to_u64()], Json.Null)
+    } else { json_clone(trigger_input) }
+    let result = RunResult {
+        status: if failed { "error" } else { "success" },
+        output: move final_out,
+        logs,
+        error: error_msg,
+    }
+    record_execution(wf, result)
+    result
+}
+
+pub fn merge_inputs(move a: Json, b: Json) -> Json {
+    match a {
+        Json.Obj { v } => {
+            let out = Json.Obj { v }
+            match b {
+                Json.Obj { v: bv } => {
+                    for i in 0..bv.len() { out = json_set_owned(move out, bv[i].k, json_clone(bv[i].v)) }
+                    return out
+                }
+                _ => return out,
+            }
+        }
+        _ => json_clone(b),
+    }
+}
+
+pub fn record_execution(wf: Workflow, result: RunResult) needs { std.sys.Fs, std.sys.Clock, std.sys.Env } {
+    let dir = data_dir()
+    let path = "$dir/executions.jsonl"
+    // Rotate history file if it grows past 2 MB to prevent unbounded disk/memory growth.
+    let sz_res = try std.sys.Fs.open(path, std.sys.OpenHow.Read)
+    match sz_res {
+        .Ok(fd) => {
+            let sz = std.sys.Fs.size(fd) ?? 0
+            let _ = try std.sys.Fs.close(move fd)
+            if sz > 2097152 {
+                let _ = write_file_fast(path, "")
+            }
+        }
+        .Err(_) => {}
+    }
+    let line = "{\"workflow\":"
+    json_escape_into(mut line, wf.name)
+    line.push(",\"status\":")
+    json_escape_into(mut line, result.status)
+    line.push(",\"at_ns\":${std.sys.Clock.now()},\"error\":")
+    json_escape_into(mut line, result.error)
+    line.push("}\n")
+    if append_file_fast(path, line) { return }
+    std.sys.Fs.make_dir_all(dir) ?? ()
+    let _ = append_file_fast(path, line)
+}
+
+pub fn append_file_fast(path: str, text: str) -> bool needs { std.sys.Fs } {
+    let opened = try std.sys.Fs.open(path, std.sys.OpenHow.Append)
+    match opened {
+        .Ok(fd) => {
+            let wrote = try std.sys.Fs.write_all(fd, std.bytes.of_str(text))
+            let _ = try std.sys.Fs.close(move fd)
+            match wrote {
+                .Ok(_) => true,
+                .Err(_) => false,
+            }
+        }
+        .Err(_) => false,
+    }
+}
+
+pub fn write_file_fast(path: str, text: str) -> bool needs { std.sys.Fs } {
+    let opened = try std.sys.Fs.open(path, std.sys.OpenHow.Truncate)
+    match opened {
+        .Ok(fd) => {
+            let wrote = try std.sys.Fs.write_all(fd, std.bytes.of_str(text))
+            let _ = try std.sys.Fs.close(move fd)
+            match wrote {
+                .Ok(_) => true,
+                .Err(_) => false,
+            }
+        }
+        .Err(_) => false,
+    }
+}
+
+test "safe data path blocks traversal" {
+    let (ok1, p1) = safe_data_path("data/lead.json", "data")
+    assert ok1 && p1 == "data/lead.json"
+    let (ok2, _e2) = safe_data_path("../../etc/passwd", "data")
+    assert !ok2
+    let (ok3, _e3) = safe_data_path("/etc/passwd", "data")
+    assert !ok3
+}
+
+test "http url validation blocks ssrf and file scheme" {
+    assert validate_http_url("https://api.example.com/v1", false).len() == 0
+    assert validate_http_url("file:///etc/passwd", false).len() > 0
+    assert validate_http_url("http://169.254.169.254/latest/meta-data", false).len() > 0
+    assert validate_http_url("http://127.0.0.1:5678/api/run", false).len() > 0
+    assert validate_http_url("http://127.0.0.1:5678/api/run", true).len() == 0
+    assert validate_http_url("-o /tmp/pwn", false).len() > 0
+    assert redact_url("https://api.example.com/x?key=secret") == "https://api.example.com/x"
+    // v0.3.0 SSRF edge cases: decimal/hex/octal IPv4, IPv4-mapped IPv6, fragment/userinfo, FQDN dot, CGNAT, domain false-positive
+    assert validate_http_url("http://2130706433/", false).len() > 0
+    assert validate_http_url("http://0x7f000001/", false).len() > 0
+    assert validate_http_url("http://0177.0.0.1/", false).len() > 0
+    assert validate_http_url("http://[::ffff:127.0.0.1]/", false).len() > 0
+    assert validate_http_url("http://localhost./", false).len() > 0
+    assert validate_http_url("http://localhost#foo", false).len() > 0
+    assert validate_http_url("http://a@b@127.0.0.1/", false).len() > 0
+    assert validate_http_url("http://100.64.0.1/", false).len() > 0
+    assert validate_http_url("http://metadata.google.internal/", false).len() > 0
+    assert validate_http_url("https://fdic.gov/api", false).len() == 0
+    // Internal state paths & dotfiles blocked in file node
+    let (ok_cred, _ec) = safe_data_path("data/credentials.enc", "data")
+    assert !ok_cred
+    let (ok_wh, _ew) = safe_data_path("data/webhooks/pwn.json", "data")
+    assert !ok_wh
+    let (ok_dot, _ed) = safe_data_path("data/.secret", "data")
+    assert !ok_dot
+}

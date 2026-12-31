@@ -1,0 +1,10 @@
+size_bytes 702944
+startup_nodes_ms median/min (1.12, 1.01)
+workflow_lead_ms median/min (1.27, 1.2)
+workflow_cleanup_ms median/min (1.24, 1.14)
+rss_idle_kb 2252
+health bytes 173 ms median/min 0.059 0.055
+ui bytes 53045 ms median/min 0.081 0.066
+nodes_api bytes 722 ms median/min 0.058 0.05
+api_run_cleanup_ms median/min 0.076 0.069
+rss_load_kb 2468

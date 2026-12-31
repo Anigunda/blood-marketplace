@@ -1,0 +1,1047 @@
+namespace bloodflow
+
+pub struct Node {
+    pub id: str
+    pub kind: str
+    pub name: str
+    pub params: Json
+    pub x: f64
+    pub y: f64
+}
+
+pub struct Edge {
+    pub from: str
+    pub to: str
+    pub port: str
+}
+
+pub struct Workflow {
+    pub name: str
+    pub nodes: Vec<Node>
+    pub edges: Vec<Edge>
+    pub vars: Json
+}
+
+pub struct LogEntry {
+    pub node: str
+    pub name: str
+    pub kind: str
+    pub status: str
+    pub message: str
+    pub output: Json
+}
+
+pub struct RunResult {
+    pub status: str
+    pub output: Json
+    pub logs: Vec<LogEntry>
+    pub error: str
+}
+
+pub fn node_permissions(kind: str) -> Vec<str> {
+    if kind == "mcp" { return ["exec", "net"] }
+    if kind == "http" || kind == "ai" || kind == "webhook" || kind == "vutv" { return ["net"] }
+    if kind == "file" || kind == "bloodframe" || kind == "bloodsheet" { return ["fs"] }
+    if kind == "code" { return ["exec"] }
+    if kind == "schedule" || kind == "delay" { return ["time"] }
+    []
+}
+
+pub fn workflow_permissions(wf: Workflow) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..wf.nodes.len() {
+        let perms = node_permissions(wf.nodes[i].kind)
+        for k in 0..perms.len() {
+            let found = false
+            for m in 0..out.len() {
+                if out[m] == perms[k] { found = true }
+            }
+            if !found { out.push(perms[k].clone()) }
+        }
+    }
+    out
+}
+
+pub fn str_in(key: str, allowed: Vec<str>) -> bool {
+    for i in 0..allowed.len() {
+        if allowed[i] == key { return true }
+    }
+    false
+}
+
+pub fn allowed_param_keys(kind: str) -> Vec<str> {
+    if kind == "webhook" { return ["payload", "path", "method", "retries", "continueOnError"] }
+    if kind == "schedule" { return ["cron", "timezone", "payload", "retries", "continueOnError"] }
+    if kind == "http" { return ["method", "url", "headers", "body", "credential", "retries", "continueOnError"] }
+    if kind == "if" { return ["field", "operator", "value", "retries", "continueOnError"] }
+    if kind == "switch" { return ["field", "retries", "continueOnError"] }
+    if kind == "set" { return ["fields", "retries", "continueOnError"] }
+    if kind == "code" { return ["language", "expression", "code", "retries", "continueOnError"] }
+    if kind == "filter" { return ["field", "operator", "value", "retries", "continueOnError"] }
+    if kind == "sort" { return ["field", "descending", "retries", "continueOnError"] }
+    if kind == "limit" { return ["count", "retries", "continueOnError"] }
+    if kind == "splitmerge" { return ["mode", "field", "retries", "continueOnError"] }
+    if kind == "file" { return ["operation", "path", "content", "format", "retries", "continueOnError"] }
+    if kind == "transform" { return ["mode", "fields", "retries", "continueOnError"] }
+    if kind == "delay" { return ["ms", "seconds", "retries", "continueOnError"] }
+    if kind == "ai" { return ["baseUrl", "model", "prompt", "credential", "retries", "continueOnError"] }
+    if kind == "mcp" { return ["command", "args", "tool", "arguments", "retries", "continueOnError"] }
+    if kind == "bloodframe" { return ["path", "pipeline", "output", "format", "delimiter", "retries", "continueOnError"] }
+    if kind == "bloodsheet" { return ["operation", "path", "output", "retries", "continueOnError"] }
+    if kind == "vutv" { return ["host", "port", "mac", "action", "value", "clientId", "username", "password", "waitMs", "retries", "continueOnError"] }
+    ["retries", "continueOnError"]
+}
+
+// Strict schema key validation: rejects typos like "connections" instead of "edges"
+// or "parameters" instead of "params" instead of silently ignoring them.
+pub fn validate_workflow_json(doc: Json) -> str {
+    match doc {
+        Json.Obj { v: top } => {
+            if json_has(doc, "workflow") {
+                for i in 0..top.len() {
+                    let k = top[i].k
+                    if k != "workflow" && k != "input" {
+                        return "unknown wrapper key \"$k\" (allowed: workflow, input)"
+                    }
+                }
+            }
+        }
+        _ => return "workflow JSON must be an object",
+    }
+    let root = if json_has(doc, "workflow") { json_get(doc, "workflow") } else { json_clone(doc) }
+    match root {
+        Json.Obj { v } => {
+            let allowed_wf: Vec<str> = ["name", "version", "nodes", "edges", "vars", "folder", "description"]
+            for i in 0..v.len() {
+                let k = v[i].k
+                if !str_in(k, allowed_wf) {
+                    if k == "connections" { return "unknown workflow key \"connections\" (did you mean \"edges\"?)" }
+                    if k == "node" { return "unknown workflow key \"node\" (did you mean \"nodes\"?)" }
+                    if k == "edge" { return "unknown workflow key \"edge\" (did you mean \"edges\"?)" }
+                    return "unknown workflow key \"$k\" (allowed: name, version, nodes, edges, vars, folder, description)"
+                }
+            }
+        }
+        _ => return "workflow must be a JSON object",
+    }
+    let raw_nodes = json_get(root, "nodes")
+    match raw_nodes {
+        Json.Arr { v } => {
+            let allowed_node: Vec<str> = ["id", "type", "kind", "name", "params", "x", "y"]
+            for i in 0..v.len() {
+                match v[i] {
+                    Json.Obj { v: nv } => {
+                        let has_kind = false
+                        for j in 0..nv.len() {
+                            let k = nv[j].k
+                            if k == "type" || k == "kind" { has_kind = true }
+                            if !str_in(k, allowed_node) {
+                                if k == "parameters" { return "node[$i]: unknown key \"parameters\" (did you mean \"params\"?)" }
+                                return "node[$i]: unknown key \"$k\""
+                            }
+                        }
+                        if !has_kind { return "node[$i]: missing required \"type\" field" }
+                        let kind = json_get_str(v[i], "type", json_get_str(v[i], "kind", ""))
+                        if !known_kind(kind) { return "node[$i]: unknown node type \"$kind\"" }
+                        let p = json_get(v[i], "params")
+                        match p {
+                            Json.Null => {}
+                            Json.Obj { v: pv } => {
+                                let pkeys = allowed_param_keys(kind)
+                                for j in 0..pv.len() {
+                                    let pk = pv[j].k
+                                    if !str_in(pk, pkeys) {
+                                        if kind == "sort" && pk == "order" { return "node[$i] (sort): unknown param \"order\" (use boolean \"descending\")" }
+                                        if (kind == "if" || kind == "filter") && pk == "condition" { return "node[$i] ($kind): unknown param \"condition\" (use \"field\", \"operator\", \"value\")" }
+                                        return "node[$i] ($kind): unknown param \"$pk\""
+                                    }
+                                }
+                            }
+                            _ => return "node[$i]: \"params\" must be an object",
+                        }
+                    }
+                    _ => return "node[$i]: must be an object",
+                }
+            }
+        }
+        _ => return "workflow \"nodes\" must be an array",
+    }
+    let raw_edges = json_get(root, "edges")
+    match raw_edges {
+        Json.Null => {}
+        Json.Arr { v } => {
+            let allowed_edge: Vec<str> = ["id", "from", "source", "to", "target", "port"]
+            for i in 0..v.len() {
+                match v[i] {
+                    Json.Obj { v: ev } => {
+                        for j in 0..ev.len() {
+                            let k = ev[j].k
+                            if !str_in(k, allowed_edge) {
+                                return "edge[$i]: unknown key \"$k\" (allowed: id, from, source, to, target, port)"
+                            }
+                        }
+                    }
+                    _ => return "edge[$i]: must be an object",
+                }
+            }
+        }
+        _ => return "workflow \"edges\" must be an array",
+    }
+    ""
+}
+
+pub fn parse_workflow(doc: Json) -> Workflow {
+    let root = if json_has(doc, "workflow") { json_get(doc, "workflow") } else { json_clone(doc) }
+    let nodes: Vec<Node> = []
+    let raw_nodes = json_get(root, "nodes")
+    match raw_nodes {
+        Json.Arr { v } => {
+            for i in 0..v.len() {
+                let n = v[i]
+                let kind = json_get_str(n, "type", json_get_str(n, "kind", "set"))
+                nodes.push(Node {
+                    id: json_get_str(n, "id", "n$i"),
+                    kind,
+                    name: json_get_str(n, "name", kind.clone()),
+                    params: json_get(n, "params"),
+                    x: json_get_num(n, "x", 0.0),
+                    y: json_get_num(n, "y", 0.0),
+                })
+            }
+        }
+        _ => {}
+    }
+    let edges: Vec<Edge> = []
+    let raw_edges = json_get(root, "edges")
+    match raw_edges {
+        Json.Arr { v } => {
+            for i in 0..v.len() {
+                let e = v[i]
+                edges.push(Edge {
+                    from: json_get_str(e, "from", json_get_str(e, "source", "")),
+                    to: json_get_str(e, "to", json_get_str(e, "target", "")),
+                    port: json_get_str(e, "port", ""),
+                })
+            }
+        }
+        _ => {}
+    }
+    Workflow {
+        name: json_get_str(root, "name", "Untitled workflow"),
+        nodes,
+        edges,
+        vars: json_get(root, "vars"),
+    }
+}
+
+pub fn validate_workflow(wf: Workflow) -> str {
+    let (err, _order) = validate_with_order(wf)
+    err
+}
+
+// Validation + topological order in one pass (execute used to pay for both twice).
+pub fn validate_with_order(wf: Workflow) -> (str, Vec<u64>) {
+    if wf.nodes.len() == 0 { return ("workflow has no nodes", []) }
+    for i in 0..wf.nodes.len() {
+        for k in i + 1..wf.nodes.len() {
+            if wf.nodes[i].id == wf.nodes[k].id { return ("duplicate node id ${wf.nodes[i].id}", []) }
+        }
+        if !known_kind(wf.nodes[i].kind) { return ("unknown node type ${wf.nodes[i].kind}", []) }
+    }
+    for i in 0..wf.edges.len() {
+        if node_index(wf, wf.edges[i].from) < 0 { return ("edge from unknown node ${wf.edges[i].from}", []) }
+        if node_index(wf, wf.edges[i].to) < 0 { return ("edge to unknown node ${wf.edges[i].to}", []) }
+    }
+    let order = topo_order(wf)
+    if order.len() != wf.nodes.len() { return ("workflow contains a cycle", []) }
+    ("", order)
+}
+
+pub fn known_kind(kind: str) -> bool {
+    kind == "webhook" || kind == "schedule" || kind == "http" || kind == "if" || kind == "switch" || kind == "set" || kind == "code" || kind == "filter" || kind == "sort" || kind == "limit" || kind == "splitmerge" || kind == "file" || kind == "transform" || kind == "delay" || kind == "ai" || kind == "mcp" || kind == "bloodframe" || kind == "bloodsheet" || kind == "vutv"
+}
+
+pub fn node_index(wf: Workflow, id: str) -> i64 {
+    for i in 0..wf.nodes.len() {
+        if wf.nodes[i].id == id { return i.to_i64() }
+    }
+    -1
+}
+
+// Edge endpoint indices, resolved once instead of per node per edge.
+pub fn edge_indices(wf: Workflow) -> (Vec<i64>, Vec<i64>) {
+    let from_idx: Vec<i64> = []
+    let to_idx: Vec<i64> = []
+    for i in 0..wf.edges.len() {
+        from_idx.push(node_index(wf, wf.edges[i].from))
+        to_idx.push(node_index(wf, wf.edges[i].to))
+    }
+    (from_idx, to_idx)
+}
+
+pub fn topo_order(wf: Workflow) -> Vec<u64> {
+    let (from_idx, to_idx) = edge_indices(wf)
+    let indeg: Vec<u64> = []
+    for i in 0..wf.nodes.len() { indeg.push(0) }
+    for i in 0..wf.edges.len() {
+        if to_idx[i] >= 0 { indeg[to_idx[i].to_u64()] += 1 }
+    }
+    let queue: Vec<u64> = []
+    for i in 0..wf.nodes.len() {
+        if indeg[i] == 0 { queue.push(i) }
+    }
+    let order: Vec<u64> = []
+    let head: u64 = 0
+    while head < queue.len() {
+        let cur = queue[head]
+        head += 1
+        order.push(cur)
+        for i in 0..wf.edges.len() {
+            if from_idx[i] >= 0 && from_idx[i].to_u64() == cur && to_idx[i] >= 0 {
+                let t = to_idx[i].to_u64()
+                indeg[t] -= 1
+                if indeg[t] == 0 { queue.push(t) }
+            }
+        }
+    }
+    order
+}
+
+pub fn substitute(text: str, input: Json, vars: Json) -> str {
+    if !text.contains("$${") { return text.clone() }
+    let out = ""
+    if !text.contains("$${") { return text.clone() }
+    let i: u64 = 0
+    while i < text.len() {
+        let mark = text.find_from("$${", i) ?? text.len()
+        if mark > i { out.push(text[i..mark]) }
+        if mark >= text.len() { break }
+        let end = text.find_from("}", mark) ?? text.len()
+        let expr = text[mark + 2..end]
+        let val = eval_expr(expr.trim(), input, vars)
+        out.push(json_str(val, json_encode(val)))
+        i = end + 1
+    }
+    out
+}
+
+pub fn eval_expr(expr: str, input: Json, vars: Json) -> Json {
+    if expr.starts_with("vars.") { return json_path(vars, expr[5..expr.len()]) }
+    if expr.starts_with("env.") { return json_path(vars, expr) }
+    if expr.starts_with("input.") { return json_path(input, expr[6..expr.len()]) }
+    if expr == "input" { return json_clone(input) }
+    let direct = json_path(input, expr)
+    if !is_null(direct) { return direct }
+    Json.Str { v: expr.clone() }
+}
+
+pub fn is_null(j: Json) -> bool {
+    match j {
+        Json.Null => true,
+        _ => false,
+    }
+}
+
+pub fn compare(op: str, left: Json, right: Json) -> bool {
+    if op == "exists" { return !is_null(left) }
+    if op == "truthy" { return json_truthy(left) }
+    if op == "contains" { return json_str(left, "").contains(json_str(right, "")) }
+    if op == "startsWith" { return json_str(left, "").starts_with(json_str(right, "")) }
+    let ln = json_num(left, 0.0)
+    let rn = json_num(right, 0.0)
+    let numeric = is_num(left) && is_num(right)
+    if op == "==" || op == "eq" {
+        if numeric { return ln == rn }
+        if is_str(left) && is_str(right) { return json_str(left, "") == json_str(right, "") }
+        return json_encode(left) == json_encode(right)
+    }
+    if op == "!=" || op == "ne" {
+        if numeric { return ln != rn }
+        if is_str(left) && is_str(right) { return json_str(left, "") != json_str(right, "") }
+        return json_encode(left) != json_encode(right)
+    }
+    if op == ">" || op == "gt" { return ln > rn }
+    if op == ">=" || op == "gte" { return ln >= rn }
+    if op == "<" || op == "lt" { return ln < rn }
+    if op == "<=" || op == "lte" { return ln <= rn }
+    false
+}
+
+pub fn is_str(j: Json) -> bool {
+    match j {
+        Json.Str { v } => true,
+        _ => false,
+    }
+}
+
+pub fn is_num(j: Json) -> bool {
+    match j {
+        Json.Num { v } => true,
+        _ => false,
+    }
+}
+
+pub fn as_items(input: Json) -> Vec<Json> {
+    match input {
+        Json.Arr { v } => {
+            let out: Vec<Json> = []
+            for i in 0..v.len() { out.push(json_clone(v[i])) }
+            out
+        }
+        Json.Null => [],
+        _ => [json_clone(input)],
+    }
+}
+
+pub fn items_json(move items: Vec<Json>) -> Json {
+    Json.Arr { v: items }
+}
+
+pub struct NodeOutcome {
+    pub ok: bool
+    pub output: Json
+    pub branch: str
+    pub error: str
+}
+
+pub fn outcome_ok(output: Json) -> NodeOutcome {
+    NodeOutcome { ok: true, output: json_clone(output), branch: "", error: "" }
+}
+
+// For freshly built outputs: move instead of deep-cloning.
+pub fn outcome_ok_owned(move output: Json) -> NodeOutcome {
+    NodeOutcome { ok: true, output: move output, branch: "", error: "" }
+}
+
+pub fn outcome_err(msg: str) -> NodeOutcome {
+    NodeOutcome { ok: false, output: Json.Null, branch: "", error: msg.clone() }
+}
+
+pub fn execute_pure(node: Node, input: Json, vars: Json) -> NodeOutcome {
+    let p = node.params
+    if node.kind == "webhook" || node.kind == "schedule" {
+        let payload = json_get(p, "payload")
+        if !is_null(payload) { return outcome_ok(payload) }
+        if !is_null(input) { return outcome_ok(json_clone(input)) }
+        return outcome_ok(Json.Obj { v: [Pair { k: "trigger", v: Json.Str { v: node.kind.clone() } }] })
+    }
+    if node.kind == "set" {
+        let fields = json_get(p, "fields")
+        return outcome_ok_owned(apply_set_obj(input, fields, vars))
+    }
+    if node.kind == "if" {
+        let field = json_get_str(p, "field", "")
+        let op = json_get_str(p, "operator", "truthy")
+        let left = if field.len() > 0 { json_path(input, field) } else { json_clone(input) }
+        let right = json_get(p, "value")
+        let result = compare(op, left, right)
+        let out = NodeOutcome { ok: true, output: json_clone(input), branch: if result { "true" } else { "false" }, error: "" }
+        return out
+    }
+    if node.kind == "switch" {
+        let field = json_get_str(p, "field", "")
+        let val = json_str(json_path(input, field), "")
+        return NodeOutcome { ok: true, output: json_clone(input), branch: val, error: "" }
+    }
+    if node.kind == "filter" {
+        let field = json_get_str(p, "field", "")
+        let op = json_get_str(p, "operator", "truthy")
+        let right = json_get(p, "value")
+        let kept: Vec<Json> = []
+        match input {
+            Json.Arr { v } => {
+                for i in 0..v.len() {
+                    if filter_item_matches(v[i], field, op, right) { kept.push(json_clone(v[i])) }
+                }
+            }
+            Json.Null => {}
+            _ => {
+                if filter_item_matches(input, field, op, right) { kept.push(json_clone(input)) }
+            }
+        }
+        return outcome_ok_owned(items_json(move kept))
+    }
+    if node.kind == "sort" {
+        let field = json_get_str(p, "field", "")
+        let desc = json_get_bool(p, "descending", false)
+        match input {
+            Json.Arr { v } => {
+                let n = v.len()
+                if n <= 1 { return outcome_ok(json_clone(input)) }
+                let k_is_num: Vec<bool> = Vec.with_capacity<bool>(n)
+                let k_num: Vec<f64> = Vec.with_capacity<f64>(n)
+                let k_str: Vec<str> = Vec.with_capacity<str>(n)
+                let idx: Vec<u64> = Vec.with_capacity<u64>(n)
+                let is_simple = !field.contains(".")
+                for i in 0..n {
+                    let k = if is_simple { json_get(v[i], field) } else { json_path(v[i], field) }
+                    let is_n = is_num(k)
+                    k_is_num.push(is_n)
+                    k_num.push(if is_n { json_num(k, 0.0) } else { 0.0 })
+                    k_str.push(if is_n { "" } else { json_str(k, "") })
+                    idx.push(i)
+                }
+                bf_qsort_idx(k_is_num, k_num, k_str, mut idx, 0, n, desc)
+                let sorted: Vec<Json> = Vec.with_capacity<Json>(n)
+                for i in 0..n { sorted.push(json_clone(v[idx[i]])) }
+                return outcome_ok_owned(items_json(move sorted))
+            }
+            _ => return outcome_ok(json_clone(input)),
+        }
+    }
+    if node.kind == "limit" {
+        let raw_cnt = json_get_num(p, "count", 10.0)
+        let count: u64 = if raw_cnt <= 0.0 { 0 } else if raw_cnt > 1000000.0 { 1000000 } else { raw_cnt.to_u64() }
+        let kept: Vec<Json> = []
+        match input {
+            Json.Arr { v } => {
+                for i in 0..v.len() {
+                    if i < count { kept.push(json_clone(v[i])) }
+                }
+            }
+            Json.Null => {}
+            _ => {
+                if count > 0 { kept.push(json_clone(input)) }
+            }
+        }
+        return outcome_ok_owned(items_json(move kept))
+    }
+    if node.kind == "splitmerge" {
+        let mode = json_get_str(p, "mode", "split")
+        if mode == "merge" {
+            let items = as_items(input)
+            let merged = Json.Obj { v: [] }
+            for i in 0..items.len() {
+                match items[i] {
+                    Json.Obj { v } => {
+                        for k in 0..v.len() { merged = json_set_owned(move merged, v[k].k, json_clone(v[k].v)) }
+                    }
+                    _ => {}
+                }
+            }
+            return outcome_ok_owned(move merged)
+        }
+        let field = json_get_str(p, "field", "items")
+        let inner = json_path(input, field)
+        return outcome_ok_owned(move inner)
+    }
+    if node.kind == "transform" {
+        return transform_node(p, input, vars)
+    }
+    if node.kind == "code" {
+        return code_node(p, input, vars)
+    }
+    if node.kind == "delay" {
+        return outcome_ok(json_clone(input))
+    }
+    outcome_err("node type ${node.kind} requires IO runner")
+}
+
+pub fn filter_item_matches(item: Json, field: str, op: str, right: Json) -> bool {
+    if field.len() == 0 { return compare(op, item, right) }
+    if !field.contains(".") {
+        match item {
+            Json.Obj { v } => {
+                for i in 0..v.len() {
+                    if v[i].k == field { return compare(op, v[i].v, right) }
+                }
+                return compare(op, Json.Null, right)
+            }
+            _ => return compare(op, Json.Null, right),
+        }
+    }
+    let left = json_path(item, field)
+    compare(op, left, right)
+}
+
+pub fn apply_set_obj(input: Json, fields: Json, vars: Json) -> Json {
+    let base = match input {
+        Json.Obj { v } => json_clone(input),
+        _ => Json.Obj { v: [] },
+    }
+    match fields {
+        Json.Obj { v } => {
+            for i in 0..v.len() {
+                let raw = v[i].v
+                let val = match raw {
+                    Json.Str { v: s } => {
+                        let sub = substitute(s, input, vars)
+                        if sub.starts_with("{") || sub.starts_with("[") {
+                            let (pj, perr) = parse_json_checked(sub)
+                            if perr.len() == 0 { pj } else { Json.Str { v: sub } }
+                        } else { Json.Str { v: sub } }
+                    }
+                    _ => json_clone(raw),
+                }
+                base = json_set_owned(move base, v[i].k, move val)
+            }
+        }
+        _ => {}
+    }
+    base
+}
+
+pub fn apply_pick_obj(item: Json, field_names: Vec<str>) -> Json {
+    let pairs: Vec<Pair> = Vec.with_capacity<Pair>(field_names.len())
+    for i in 0..field_names.len() {
+        let f = field_names[i]
+        let v = if !f.contains(".") { json_get(item, f) } else { json_path(item, f) }
+        pairs.push(Pair { k: f.clone(), v: move v })
+    }
+    Json.Obj { v: pairs }
+}
+
+pub fn pick_field_names(p: Json) -> Vec<str> {
+    let out: Vec<str> = []
+    match json_get(p, "fields") {
+        Json.Arr { v } => {
+            for i in 0..v.len() { out.push(json_str(v[i], "")) }
+        }
+        _ => {}
+    }
+    out
+}
+
+pub fn transform_node(p: Json, input: Json, vars: Json) -> NodeOutcome {
+    let mode = json_get_str(p, "mode", "json")
+    if mode == "csvToJson" {
+        let text = json_get_str(input, "text", json_get_str(input, "data", json_str(input, "")))
+        return outcome_ok_owned(csv_to_json(text))
+    }
+    if mode == "jsonToCsv" {
+        match input {
+            Json.Arr { v } => {
+                let csv = json_to_csv_slice(v)
+                return outcome_ok_owned(Json.Obj { v: [Pair { k: "text", v: Json.Str { v: move csv } }] })
+            }
+            _ => {
+                let items = as_items(input)
+                let csv = json_to_csv(items)
+                return outcome_ok_owned(Json.Obj { v: [Pair { k: "text", v: Json.Str { v: move csv } }] })
+            }
+        }
+    }
+    if mode == "pick" {
+        let fnames = pick_field_names(p)
+        match input {
+            Json.Arr { v } => {
+                let out: Vec<Json> = Vec.with_capacity<Json>(v.len())
+                for i in 0..v.len() { out.push(apply_pick_obj(v[i], fnames)) }
+                return outcome_ok_owned(Json.Arr { v: out })
+            }
+            _ => return outcome_ok_owned(apply_pick_obj(input, fnames)),
+        }
+    }
+    outcome_ok(json_clone(input))
+}
+
+fn looks_numeric(s: str) -> bool {
+    let n = s.len()
+    if n == 0 { return false }
+    let i: u64 = 0
+    if s.byte(0) == 45u8 || s.byte(0) == 43u8 { i = 1 }
+    if i >= n { return false }
+    let c = s.byte(i)
+    (c >= 48u8 && c <= 57u8) || c == 46u8
+}
+
+fn parse_csv_cell_val(cell: str) -> Json {
+    let trimmed = cell.trim()
+    if !looks_numeric(trimmed) { return Json.Str { v: cell.clone() } }
+    let n = trimmed.len()
+    let i: u64 = 0
+    let neg = false
+    if trimmed.byte(0) == 45u8 { neg = true; i = 1 }
+    else if trimmed.byte(0) == 43u8 { i = 1 }
+    let val: f64 = 0.0
+    let digits: u64 = 0
+    while i < n {
+        let c = trimmed.byte(i)
+        if c >= 48u8 && c <= 57u8 {
+            val = val * 10.0 + (c - 48u8).to_f64()
+            digits += 1
+            i += 1
+        } else { break }
+    }
+    if i == n && digits > 0 {
+        return Json.Num { v: if neg { 0.0 - val } else { val } }
+    }
+    if i < n && trimmed.byte(i) == 46u8 {
+        i += 1
+        let scale: f64 = 0.1
+        let fdigits: u64 = 0
+        while i < n {
+            let c = trimmed.byte(i)
+            if c >= 48u8 && c <= 57u8 {
+                val = val + (c - 48u8).to_f64() * scale
+                scale = scale * 0.1
+                fdigits += 1
+                i += 1
+            } else { break }
+        }
+        if i == n && fdigits > 0 && digits + fdigits <= 15 {
+            return Json.Num { v: if neg { 0.0 - val } else { val } }
+        }
+    }
+    let parsed = try std.num.parse_f64(trimmed)
+    match parsed {
+        .Ok(num) => Json.Num { v: num },
+        .Err(_) => Json.Str { v: cell.clone() },
+    }
+}
+
+pub fn parse_csv_headers(header_line: str) -> Vec<str> {
+    let raw = split_csv_line(header_line)
+    let out: Vec<str> = Vec.with_capacity<str>(raw.len())
+    for i in 0..raw.len() { out.push(raw[i].trim().clone()) }
+    out
+}
+
+pub fn csv_chunk_to_items(text: str, headers: Vec<str>) -> Vec<Json> {
+    let rows: Vec<Json> = []
+    let n = text.len()
+    let ncols = headers.len()
+    let pos: u64 = 0
+    while pos < n {
+        // Scan one record (quote-aware for embedded newlines inside quotes)
+        let start = pos
+        let in_q = false
+        while pos < n {
+            let c = text.byte(pos)
+            if c == 34u8 { in_q = !in_q }
+            else if !in_q && (c == 10u8 || c == 13u8) { break }
+            pos += 1
+        }
+        let end = pos
+        if pos < n && text.byte(pos) == 13u8 { pos += 1 }
+        if pos < n && text.byte(pos) == 10u8 { pos += 1 }
+        if end == start { continue }
+        let line = text[start..end]
+        if line.trim().len() == 0 { continue }
+        let cells = split_csv_line(line)
+        let pairs: Vec<Pair> = Vec.with_capacity<Pair>(ncols)
+        for k in 0..ncols {
+            let val = if k < cells.len() { parse_csv_cell_val(cells[k]) } else { Json.Str { v: "" } }
+            pairs.push(Pair { k: headers[k].clone(), v: move val })
+        }
+        rows.push(Json.Obj { v: pairs })
+    }
+    rows
+}
+
+pub fn csv_to_json(text: str) -> Json {
+    let n = text.len()
+    if n == 0 { return Json.Arr { v: [] } }
+    // Strip optional UTF-8 BOM
+    let start: u64 = if n >= 3 && text.byte(0) == 239u8 && text.byte(1) == 187u8 && text.byte(2) == 191u8 { 3 } else { 0 }
+    let he = start
+    let in_q = false
+    while he < n {
+        let c = text.byte(he)
+        if c == 34u8 { in_q = !in_q }
+        else if !in_q && (c == 10u8 || c == 13u8) { break }
+        he += 1
+    }
+    let headers = parse_csv_headers(text[start..he])
+    let body_start = he
+    if body_start < n && text.byte(body_start) == 13u8 { body_start += 1 }
+    if body_start < n && text.byte(body_start) == 10u8 { body_start += 1 }
+    if body_start >= n { return Json.Arr { v: [] } }
+    Json.Arr { v: csv_chunk_to_items(text[body_start..n], headers) }
+}
+
+// Slice-based CSV line splitter: pushes whole slices instead of 1-byte pushes.
+pub fn split_csv_line(line: str) -> Vec<str> {
+    let n = line.len()
+    if n > 0 && line.byte(n - 1) == 13u8 { n = n - 1 }
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while true {
+        if i >= n {
+            out.push("")
+            break
+        }
+        if line.byte(i) == 34u8 {
+            i += 1
+            let cur = ""
+            let run = i
+            while i < n {
+                let c = line.byte(i)
+                if c == 34u8 {
+                    if i > run { cur.push(line[run..i]) }
+                    if i + 1 < n && line.byte(i + 1) == 34u8 {
+                        cur.push("\"")
+                        i += 2
+                        run = i
+                    } else {
+                        i += 1
+                        run = i
+                        break
+                    }
+                } else {
+                    i += 1
+                }
+            }
+            if i > run { cur.push(line[run..i]) }
+            // Skip any trailing chars up to comma
+            while i < n && line.byte(i) != 44u8 { i += 1 }
+            out.push(move cur)
+            if i < n && line.byte(i) == 44u8 { i += 1; continue }
+            break
+        }
+        let start = i
+        while i < n && line.byte(i) != 44u8 { i += 1 }
+        out.push(line[start..i].clone())
+        if i < n && line.byte(i) == 44u8 { i += 1; continue }
+        break
+    }
+    out
+}
+
+pub fn append_csv_cell(mut out: str, cell: str) {
+    let needs_quote = false
+    for i in 0..cell.len() {
+        let c = cell.byte(i)
+        if c == 44u8 || c == 34u8 || c == 10u8 || c == 13u8 { needs_quote = true; break }
+    }
+    if !needs_quote {
+        out.push(cell)
+        return
+    }
+    out.push("\"")
+    let run: u64 = 0
+    for i in 0..cell.len() {
+        if cell.byte(i) == 34u8 {
+            if i > run { out.push(cell[run..i]) }
+            out.push("\"\"")
+            run = i + 1
+        }
+    }
+    if cell.len() > run { out.push(cell[run..cell.len()]) }
+    out.push("\"")
+}
+
+pub fn json_obj_headers(item: Json) -> Vec<str> {
+    let headers: Vec<str> = []
+    match item {
+        Json.Obj { v } => {
+            for i in 0..v.len() { headers.push(v[i].k.clone()) }
+        }
+        _ => {}
+    }
+    headers
+}
+
+pub fn append_csv_header(mut out: str, headers: Vec<str>) {
+    for i in 0..headers.len() {
+        if i > 0 { out.push(",") }
+        append_csv_cell(mut out, headers[i])
+    }
+    out.push("\n")
+}
+
+pub fn append_csv_rows(mut out: str, items: Vec<Json>, headers: Vec<str>) {
+    for r in 0..items.len() {
+        for i in 0..headers.len() {
+            if i > 0 { out.push(",") }
+            let cell = json_field_str_direct(items[r], headers[i])
+            append_csv_cell(mut out, cell)
+        }
+        out.push("\n")
+    }
+}
+
+pub fn json_to_csv_slice(items: Vec<Json>) -> str {
+    if items.len() == 0 { return "" }
+    let headers = json_obj_headers(items[0])
+    if headers.len() == 0 { return json_encode(Json.Arr { v: [] }) }
+    let out = ""
+    append_csv_header(mut out, headers)
+    append_csv_rows(mut out, items, headers)
+    out
+}
+
+pub fn json_to_csv(items: Vec<Json>) -> str {
+    json_to_csv_slice(items)
+}
+
+pub fn code_node(p: Json, input: Json, vars: Json) -> NodeOutcome {
+    let expr = json_get_str(p, "expression", "")
+    if expr.len() == 0 { return outcome_ok(json_clone(input)) }
+    if expr.starts_with("return ") {
+        let rest = expr[7..expr.len()].trim()
+        return outcome_ok(eval_expr(rest, input, vars))
+    }
+    outcome_ok(eval_expr(expr, input, vars))
+}
+
+// Encode a run result straight to text: no intermediate cloned Json tree.
+pub fn run_result_encode(r: RunResult) -> str {
+    let out = "{\"status\":"
+    json_escape_into(mut out, r.status)
+    out.push(",\"output\":")
+    encode_into(mut out, r.output)
+    out.push(",\"error\":")
+    json_escape_into(mut out, r.error)
+    out.push(",\"logs\":[")
+    for i in 0..r.logs.len() {
+        if i > 0 { out.push(",") }
+        out.push("{\"node\":")
+        json_escape_into(mut out, r.logs[i].node)
+        out.push(",\"name\":")
+        json_escape_into(mut out, r.logs[i].name)
+        out.push(",\"type\":")
+        json_escape_into(mut out, r.logs[i].kind)
+        out.push(",\"status\":")
+        json_escape_into(mut out, r.logs[i].status)
+        out.push(",\"message\":")
+        json_escape_into(mut out, r.logs[i].message)
+        out.push(",\"output\":")
+        encode_into(mut out, r.logs[i].output)
+        out.push("}")
+    }
+    out.push("]}")
+    out
+}
+
+test "engine if branch and set" {
+    let doc = parse_json("{\"name\":\"t\",\"nodes\":[{\"id\":\"a\",\"type\":\"webhook\",\"params\":{\"payload\":{\"score\":80}}},{\"id\":\"b\",\"type\":\"if\",\"params\":{\"field\":\"score\",\"operator\":\">\",\"value\":50}},{\"id\":\"c\",\"type\":\"set\",\"params\":{\"fields\":{\"grade\":\"pass\"}}},{\"id\":\"d\",\"type\":\"set\",\"params\":{\"fields\":{\"grade\":\"fail\"}}}],\"edges\":[{\"from\":\"a\",\"to\":\"b\"},{\"from\":\"b\",\"to\":\"c\",\"port\":\"true\"},{\"from\":\"b\",\"to\":\"d\",\"port\":\"false\"}]}")
+    assert validate_workflow_json(doc).len() == 0
+    let wf = parse_workflow(doc)
+    assert validate_workflow(wf).len() == 0
+    let order = topo_order(wf)
+    assert order.len() == 4
+}
+
+test "strict json key validation catches connections typo" {
+    let doc = parse_json("{\"name\":\"t\",\"nodes\":[{\"id\":\"a\",\"type\":\"set\"}],\"connections\":[]}")
+    assert validate_workflow_json(doc).contains("edges")
+    let bad_param = parse_json("{\"name\":\"t\",\"nodes\":[{\"id\":\"a\",\"type\":\"sort\",\"params\":{\"field\":\"x\",\"order\":\"desc\"}}],\"edges\":[]}")
+    assert validate_workflow_json(bad_param).contains("descending")
+    let missing_type = parse_json("{\"name\":\"t\",\"nodes\":[{\"id\":\"a\"}],\"edges\":[]}")
+    assert validate_workflow_json(missing_type).contains("type")
+}
+
+test "csv transform preserves dates phones and quotes" {
+    let rows = csv_to_json("name,score,date,phone\r\nAsha,90,2026-01-05,98765-43210\r\n\"Ravi, Jr\",70,2026-01-06,\"say \"\"hi\"\"\"\r\n")
+    assert json_num(json_path(rows, "0.score"), 0.0) == 90.0
+    assert json_str(json_path(rows, "0.date"), "") == "2026-01-05"
+    assert json_str(json_path(rows, "0.phone"), "") == "98765-43210"
+    assert json_str(json_path(rows, "1.name"), "") == "Ravi, Jr"
+    let csv = json_to_csv(as_items(rows))
+    assert csv.contains("Asha,90,2026-01-05,98765-43210")
+}
+
+test "permissions include exec for mcp" {
+    let doc = parse_json("{\"nodes\":[{\"id\":\"a\",\"type\":\"http\"},{\"id\":\"b\",\"type\":\"file\"}],\"edges\":[{\"from\":\"a\",\"to\":\"b\"}]}")
+    let perms = workflow_permissions(parse_workflow(doc))
+    assert perms.len() == 2
+    let mperms = node_permissions("mcp")
+    assert mperms.len() == 2
+    assert str_in("exec", mperms) && str_in("net", mperms)
+}
+
+test "cycle detected" {
+    let doc = parse_json("{\"nodes\":[{\"id\":\"a\",\"type\":\"set\"},{\"id\":\"b\",\"type\":\"set\"}],\"edges\":[{\"from\":\"a\",\"to\":\"b\"},{\"from\":\"b\",\"to\":\"a\"}]}")
+    assert validate_workflow(parse_workflow(doc)).contains("cycle")
+}
+
+test "filter sort limit" {
+    let input = parse_json("[{\"n\":\"a\",\"s\":3},{\"n\":\"b\",\"s\":9},{\"n\":\"c\",\"s\":5}]")
+    let node = Node { id: "x", kind: "filter", name: "f", params: parse_json("{\"field\":\"s\",\"operator\":\">\",\"value\":4}"), x: 0.0, y: 0.0 }
+    let out = execute_pure(node, input, Json.Null)
+    assert out.ok
+    assert json_num(json_path(out.output, "0.s"), 0.0) == 9.0
+    let snode = Node { id: "s", kind: "sort", name: "s", params: parse_json("{\"field\":\"s\",\"descending\":true}"), x: 0.0, y: 0.0 }
+    let sout = execute_pure(snode, input, Json.Null)
+    assert json_num(json_path(sout.output, "0.s"), 0.0) == 9.0
+    let lnode = Node { id: "l", kind: "limit", name: "l", params: parse_json("{\"count\":1}"), x: 0.0, y: 0.0 }
+    let lout = execute_pure(lnode, sout.output, Json.Null)
+    assert json_num(json_path(lout.output, "0.s"), 0.0) == 9.0
+}
+
+test "switch branch" {
+    let node = Node { id: "x", kind: "switch", name: "s", params: parse_json("{\"field\":\"kind\"}"), x: 0.0, y: 0.0 }
+    let out = execute_pure(node, parse_json("{\"kind\":\"vip\"}"), Json.Null)
+    assert out.branch == "vip"
+}
+
+test "set substitution vars" {
+    let node = Node { id: "x", kind: "set", name: "s", params: parse_json("{\"fields\":{\"greeting\":\"hi $${name} from $${vars.city}\",\"tag\":\"[INFO] ok\"}}"), x: 0.0, y: 0.0 }
+    let out = execute_pure(node, parse_json("{\"name\":\"Asha\"}"), parse_json("{\"city\":\"Hyderabad\"}"))
+    assert json_str(json_get(out.output, "greeting"), "") == "hi Asha from Hyderabad"
+    assert json_str(json_get(out.output, "tag"), "") == "[INFO] ok"
+}
+
+fn bf_cmp_keys(k_is_num: Vec<bool>, k_num: Vec<f64>, k_str: Vec<str>, a: u64, b: u64, desc: bool) -> bool {
+    let cmp: i64 = if k_is_num[a] && k_is_num[b] {
+        if k_num[a] < k_num[b] { -1 } else if k_num[a] > k_num[b] { 1 } else { 0 }
+    } else if k_is_num[a] {
+        -1
+    } else if k_is_num[b] {
+        1
+    } else {
+        if k_str[a] < k_str[b] { -1 } else if k_str[a] > k_str[b] { 1 } else { 0 }
+    }
+    if desc { cmp > 0 } else { cmp < 0 }
+}
+
+pub fn bf_qsort_idx(k_is_num: Vec<bool>, k_num: Vec<f64>, k_str: Vec<str>, mut idx: Vec<u64>, start_lo: u64, start_hi: u64, desc: bool) {
+    let lo = start_lo
+    let hi = start_hi
+    while hi > lo + 1 {
+        let mid = lo + (hi - lo) / 2
+        let a = idx[lo]
+        let b = idx[mid]
+        let d = idx[hi - 1]
+        let pivot = if bf_cmp_keys(k_is_num, k_num, k_str, a, b, desc) {
+            if bf_cmp_keys(k_is_num, k_num, k_str, b, d, desc) { b }
+            else if bf_cmp_keys(k_is_num, k_num, k_str, a, d, desc) { d }
+            else { a }
+        } else {
+            if bf_cmp_keys(k_is_num, k_num, k_str, a, d, desc) { a }
+            else if bf_cmp_keys(k_is_num, k_num, k_str, b, d, desc) { d }
+            else { b }
+        }
+        let i = lo
+        let j = hi - 1
+        while i <= j {
+            while i < hi && bf_cmp_keys(k_is_num, k_num, k_str, idx[i], pivot, desc) { i = i + 1 }
+            while j > lo && bf_cmp_keys(k_is_num, k_num, k_str, pivot, idx[j], desc) { j = j - 1 }
+            if i <= j {
+                let tmp = idx[i]
+                idx[i] = idx[j]
+                idx[j] = tmp
+                i = i + 1
+                if j == 0 { break }
+                j = j - 1
+            }
+        }
+        let left_hi = j + 1
+        let left_len = if left_hi > lo { left_hi - lo } else { 0 }
+        let right_len = if hi > i { hi - i } else { 0 }
+        if left_len < right_len {
+            if left_len > 1 { bf_qsort_idx(k_is_num, k_num, k_str, mut idx, lo, left_hi, desc) }
+            lo = i
+        } else {
+            if right_len > 1 { bf_qsort_idx(k_is_num, k_num, k_str, mut idx, i, hi, desc) }
+            hi = left_hi
+        }
+    }
+}
+
+test "sort negative limit and large array" {
+    let arr: Vec<Json> = []
+    for i in 0..200 {
+        let s = ((i * 37) % 200).to_f64()
+        arr.push(Json.Obj { v: [Pair { k: "s", v: Json.Num { v: s } }] })
+    }
+    let snode = Node { id: "s", kind: "sort", name: "s", params: parse_json("{\"field\":\"s\",\"descending\":true}"), x: 0.0, y: 0.0 }
+    let sout = execute_pure(snode, Json.Arr { v: arr }, Json.Null)
+    assert sout.ok
+    assert json_num(json_path(sout.output, "0.s"), 0.0) == 199.0
+    assert json_num(json_path(sout.output, "199.s"), 0.0) == 0.0
+    let lnode = Node { id: "l", kind: "limit", name: "l", params: parse_json("{\"count\":-5}"), x: 0.0, y: 0.0 }
+    let lout = execute_pure(lnode, sout.output, Json.Null)
+    assert lout.ok && json_encode(lout.output) == "[]"
+}

@@ -1,0 +1,1316 @@
+namespace bloodsheet
+
+// Data-cleanup / pandas-style functions: the BloodSheet differentiator.
+// Excel makes you nest TRIM+PROPER+SUBSTITUTE+helper columns (or open
+// Power Query / Python). Here messy-data fixes are single formulas:
+//   =TRIMALL(A2)  =TITLECASE(A2)  =EXTRACT(A2,"email")
+//   =NORMALIZEPHONE(A2)  =CURRENCY(A2)  =PARSEDATE(A2)
+//   =SUMIF(B2:B99,"Delhi",C2:C99)  =GROUPBY(B2:B99,C2:C99,"sum","Delhi")
+//   =UNIQUECOUNT(A2:A99)  =MISSING(A2:A99)  =OUTLIER(C2,C2:C99)
+// Semantics are documented in README "Cleanup formulas". ASCII case
+// folding; non-ASCII bytes pass through untouched.
+
+// ---------- dispatch (called from eval_call before #NAME?) ----------
+
+fn eval_cleanup(wb: Workbook, sheet: str, nodes: Vec<Node>, n: str, args: Vec<u64>, mut ctx: EvalCtx) -> Option<Value> {
+    // --- text cleanup, one text argument ---
+    if n == "TRIMALL" || n == "CLEANSPACES" || n == "SQUEEZE" {
+        return Option.Some(text_fn(wb, sheet, nodes, args, mut ctx, "trimall"))
+    }
+    if n == "TITLECASE" || n == "PROPER" {
+        return Option.Some(text_fn(wb, sheet, nodes, args, mut ctx, "title"))
+    }
+    if n == "UPPER" { return Option.Some(text_fn(wb, sheet, nodes, args, mut ctx, "upper")) }
+    if n == "LOWER" { return Option.Some(text_fn(wb, sheet, nodes, args, mut ctx, "lower")) }
+    if n == "SLUGIFY" { return Option.Some(text_fn(wb, sheet, nodes, args, mut ctx, "slug")) }
+    if n == "STRIPHTML" { return Option.Some(text_fn(wb, sheet, nodes, args, mut ctx, "html")) }
+    if n == "EXTRACTEMAIL" { return Option.Some(extract_fn(wb, sheet, nodes, args, mut ctx, "email")) }
+    if n == "EXTRACTPHONE" { return Option.Some(extract_fn(wb, sheet, nodes, args, mut ctx, "phone")) }
+    if n == "EXTRACTNUMBER" { return Option.Some(extract_fn(wb, sheet, nodes, args, mut ctx, "number")) }
+    if n == "EXTRACTLETTERS" { return Option.Some(extract_fn(wb, sheet, nodes, args, mut ctx, "letters")) }
+    if n == "EXTRACTDIGITS" { return Option.Some(extract_fn(wb, sheet, nodes, args, mut ctx, "digits")) }
+    if n == "EXTRACT" {
+        if args.len() != 2 { return Option.Some(err("#VALUE!")) }
+        let kind = arg_text(wb, sheet, nodes, args[1], mut ctx) ?? return Option.Some(err("#VALUE!"))
+        return Option.Some(extract_fn(wb, sheet, nodes, args, mut ctx, lower_str(kind.trim())))
+    }
+    if n == "SPLIT" { return Option.Some(fn_split(wb, sheet, nodes, args, mut ctx)) }
+    if n == "SPLITCOUNT" { return Option.Some(fn_splitcount(wb, sheet, nodes, args, mut ctx)) }
+    if n == "REPLACEALL" || n == "SUBSTITUTEALL" {
+        if args.len() != 3 { return Option.Some(err("#VALUE!")) }
+        let s = arg_text(wb, sheet, nodes, args[0], mut ctx) ?? return Option.Some(err("#VALUE!"))
+        let from = arg_text(wb, sheet, nodes, args[1], mut ctx) ?? return Option.Some(err("#VALUE!"))
+        let to = arg_text(wb, sheet, nodes, args[2], mut ctx) ?? return Option.Some(err("#VALUE!"))
+        if from.is_empty() { return Option.Some(Value.Text { v: s.clone() }) }
+        let replaced = s.replace(from, to)
+        if replaced.len() > 32767 { return Option.Some(err("#VALUE!")) }
+        return Option.Some(Value.Text { v: move replaced })
+    }
+    if n == "REGEXREPLACE" {
+        if args.len() != 3 { return Option.Some(err("#VALUE!")) }
+        let s = arg_text(wb, sheet, nodes, args[0], mut ctx) ?? return Option.Some(err("#VALUE!"))
+        let pat = arg_text(wb, sheet, nodes, args[1], mut ctx) ?? return Option.Some(err("#VALUE!"))
+        let to = arg_text(wb, sheet, nodes, args[2], mut ctx) ?? return Option.Some(err("#VALUE!"))
+        return Option.Some(Value.Text { v: regex_replace(s, pat, to) })
+    }
+    if n == "REGEXMATCH" {
+        if args.len() != 2 { return Option.Some(err("#VALUE!")) }
+        let s = arg_text(wb, sheet, nodes, args[0], mut ctx) ?? return Option.Some(err("#VALUE!"))
+        let pat = arg_text(wb, sheet, nodes, args[1], mut ctx) ?? return Option.Some(err("#VALUE!"))
+        return Option.Some(Value.Bool { v: regex_find(s, pat).0 })
+    }
+    if n == "REGEXEXTRACT" {
+        if args.len() != 2 { return Option.Some(err("#VALUE!")) }
+        let s = arg_text(wb, sheet, nodes, args[0], mut ctx) ?? return Option.Some(err("#VALUE!"))
+        let pat = arg_text(wb, sheet, nodes, args[1], mut ctx) ?? return Option.Some(err("#VALUE!"))
+        let m = regex_find(s, pat)
+        if !m.0 { return Option.Some(Value.Text { v: "" }) }
+        return Option.Some(Value.Text { v: s[m.1..m.2].clone() })
+    }
+    // --- India / money / dates / validation ---
+    if n == "NORMALIZEPHONE" || n == "PHONEIN" || n == "CLEANPHONE" {
+        if args.len() != 1 { return Option.Some(err("#VALUE!")) }
+        let s = arg_text(wb, sheet, nodes, args[0], mut ctx) ?? return Option.Some(err("#VALUE!"))
+        let p = normalize_phone_in(s)
+        if p.is_empty() { return Option.Some(err("#VALUE!")) }
+        return Option.Some(Value.Text { v: move p })
+    }
+    if n == "CURRENCY" || n == "CLEANMONEY" || n == "PARSEMONEY" || n == "TONUMBER" {
+        if args.len() != 1 { return Option.Some(err("#VALUE!")) }
+        let v = eval_node(wb, sheet, nodes, args[0], mut ctx)
+        if v.is_err() { return Option.Some(v) }
+        let money = parse_money(value_to_text(v)) ?? return Option.Some(err("#VALUE!"))
+        return Option.Some(Value.Num { v: money })
+    }
+    if n == "FORMATINR" {
+        if args.len() != 1 { return Option.Some(err("#VALUE!")) }
+        let v = eval_node(wb, sheet, nodes, args[0], mut ctx)
+        if v.is_err() { return Option.Some(v) }
+        let x = value_to_num(v) ?? {
+            let m = parse_money(value_to_text(v)) ?? return Option.Some(err("#VALUE!"))
+            m
+        }
+        return Option.Some(Value.Text { v: format_inr(x) })
+    }
+    if n == "PARSEDATE" || n == "DATEISO" || n == "CLEANDATE" {
+        if args.len() != 1 { return Option.Some(err("#VALUE!")) }
+        let s = arg_text(wb, sheet, nodes, args[0], mut ctx) ?? return Option.Some(err("#VALUE!"))
+        let iso = parse_date_iso(s)
+        if iso.is_empty() { return Option.Some(err("#VALUE!")) }
+        return Option.Some(Value.Text { v: move iso })
+    }
+    if n == "YEAR" || n == "MONTH" || n == "DAY" {
+        if args.len() != 1 { return Option.Some(err("#VALUE!")) }
+        let s = arg_text(wb, sheet, nodes, args[0], mut ctx) ?? return Option.Some(err("#VALUE!"))
+        let iso = parse_date_iso(s)
+        if iso.is_empty() { return Option.Some(err("#VALUE!")) }
+        let part = if n == "YEAR" { iso[0..4].clone() } else if n == "MONTH" { iso[5..7].clone() } else { iso[8..10].clone() }
+        let num = std.num.parse_f64(part) ?? return Option.Some(err("#VALUE!"))
+        return Option.Some(Value.Num { v: num })
+    }
+    if n == "ISVALID" {
+        if args.len() != 2 { return Option.Some(err("#VALUE!")) }
+        let s = arg_text(wb, sheet, nodes, args[0], mut ctx) ?? return Option.Some(err("#VALUE!"))
+        let kind = arg_text(wb, sheet, nodes, args[1], mut ctx) ?? return Option.Some(err("#VALUE!"))
+        return Option.Some(Value.Bool { v: is_valid_kind(s, lower_str(kind.trim())) })
+    }
+    if n == "ISVALIDEMAIL" || n == "ISEMAIL" {
+        return Option.Some(valid_fn(wb, sheet, nodes, args, mut ctx, "email"))
+    }
+    if n == "ISVALIDPHONE" || n == "ISPHONE" {
+        return Option.Some(valid_fn(wb, sheet, nodes, args, mut ctx, "phone"))
+    }
+    if n == "ISVALIDDATE" || n == "ISDATE" {
+        return Option.Some(valid_fn(wb, sheet, nodes, args, mut ctx, "date"))
+    }
+    if n == "VALIDATEPAN" || n == "ISPAN" {
+        return Option.Some(valid_fn(wb, sheet, nodes, args, mut ctx, "pan"))
+    }
+    if n == "VALIDATEGST" || n == "ISGST" || n == "ISGSTIN" || n == "VALIDATEGSTIN" {
+        return Option.Some(valid_fn(wb, sheet, nodes, args, mut ctx, "gst"))
+    }
+    if n == "TYPEOF" {
+        if args.len() != 1 { return Option.Some(err("#VALUE!")) }
+        let v = eval_node(wb, sheet, nodes, args[0], mut ctx)
+        let t = match v {
+            Value.Empty => "empty",
+            Value.Num { .. } => "number",
+            Value.Bool { .. } => "bool",
+            Value.Err { .. } => "error",
+            Value.Text { v: s } => if s.trim().is_empty() { "empty" } else { "text" },
+        }
+        return Option.Some(Value.Text { v: t.clone() })
+    }
+    if n == "WORDCOUNT" {
+        if args.len() != 1 { return Option.Some(err("#VALUE!")) }
+        let s = arg_text(wb, sheet, nodes, args[0], mut ctx) ?? return Option.Some(err("#VALUE!"))
+        let clean = trim_all(s)
+        if clean.is_empty() { return Option.Some(Value.Num { v: 0.0 }) }
+        return Option.Some(Value.Num { v: clean.split(" ").len().to_f64() })
+    }
+    // --- fill / coalesce ---
+    if n == "FILLBLANK" || n == "COALESCE" {
+        if args.len() < 2 { return Option.Some(err("#VALUE!")) }
+        for i in 0..args.len() {
+            let v = eval_node(wb, sheet, nodes, args[i], mut ctx)
+            if v.is_err() { return Option.Some(v) }
+            if !is_blank_value(v) { return Option.Some(v.clone()) }
+        }
+        return Option.Some(Value.Empty)
+    }
+    if n == "FILLDOWN" || n == "FFILL" {
+        // FILLDOWN(A2:A99, 7) = value at position 7, or last non-blank above it
+        if args.len() != 2 { return Option.Some(err("#VALUE!")) }
+        let values = flatten_arg(wb, sheet, nodes, args[0], mut ctx)
+        let posv = eval_node(wb, sheet, nodes, args[1], mut ctx)
+        let posn = value_to_num(posv) ?? return Option.Some(err("#VALUE!"))
+        if posn < 1.0 { return Option.Some(err("#VALUE!")) }
+        let upto = std.num.min(posn.floor().to_u64(), values.len())
+        let i = upto
+        while i > 0 {
+            i = i - 1
+            if values[i].is_err() { return Option.Some(values[i].clone()) }
+            if !is_blank_value(values[i]) { return Option.Some(values[i].clone()) }
+        }
+        return Option.Some(Value.Empty)
+    }
+    // --- range profiling: dedupe / missing / unique ---
+    if n == "UNIQUECOUNT" || n == "DEDUPE" || n == "DEDUPECOUNT" || n == "NUNIQUE" {
+        if args.len() == 0 { return Option.Some(err("#VALUE!")) }
+        let values = flatten_args(wb, sheet, nodes, args, mut ctx)
+        return Option.Some(Value.Num { v: unique_keys(values).len().to_f64() })
+    }
+    if n == "DUPECOUNT" || n == "DUPLICATES" {
+        if args.len() == 0 { return Option.Some(err("#VALUE!")) }
+        let values = flatten_args(wb, sheet, nodes, args, mut ctx)
+        let total = nonblank_count(values)
+        let uniq = unique_keys(values).len()
+        return Option.Some(Value.Num { v: (total - uniq).to_f64() })
+    }
+    if n == "ISDUPE" || n == "ISDUPLICATE" {
+        if args.len() != 2 { return Option.Some(err("#VALUE!")) }
+        let needle = eval_node(wb, sheet, nodes, args[0], mut ctx)
+        if needle.is_err() { return Option.Some(needle) }
+        let needle_key = upper(trim_all(value_to_text(needle)))
+        let values = flatten_arg(wb, sheet, nodes, args[1], mut ctx)
+        let count: u64 = 0
+        for i in 0..values.len() {
+            if is_blank_value(values[i]) { continue }
+            let same = values_equal(values[i], needle)
+                || upper(trim_all(value_to_text(values[i]))) == needle_key
+            if same { count = count + 1 }
+        }
+        return Option.Some(Value.Bool { v: count > 1 })
+    }
+    if n == "MISSING" || n == "BLANKCOUNT" || n == "COUNTBLANK" {
+        if args.len() == 0 { return Option.Some(err("#VALUE!")) }
+        let values = flatten_args(wb, sheet, nodes, args, mut ctx)
+        let count: u64 = 0
+        for i in 0..values.len() {
+            if is_blank_value(values[i]) { count = count + 1 }
+        }
+        return Option.Some(Value.Num { v: count.to_f64() })
+    }
+    if n == "COUNTA" {
+        if args.len() == 0 { return Option.Some(err("#VALUE!")) }
+        let values = flatten_args(wb, sheet, nodes, args, mut ctx)
+        return Option.Some(Value.Num { v: nonblank_count(values).to_f64() })
+    }
+    // --- conditional aggregates + groupby/pivot ---
+    if n == "SUMIF" || n == "COUNTIF" || n == "AVERAGEIF" || n == "AVGIF" {
+        return Option.Some(fn_conditional(wb, sheet, nodes, n, args, mut ctx))
+    }
+    if n == "GROUPBY" || n == "PIVOT" {
+        return Option.Some(fn_groupby(wb, sheet, nodes, args, mut ctx))
+    }
+    if n == "RANK" {
+        if args.len() < 2 || args.len() > 3 { return Option.Some(err("#VALUE!")) }
+        let v = eval_node(wb, sheet, nodes, args[0], mut ctx)
+        if v.is_err() { return Option.Some(v) }
+        let x = value_to_num(v) ?? return Option.Some(err("#VALUE!"))
+        let values = flatten_arg(wb, sheet, nodes, args[1], mut ctx)
+        let nums = numbers_of(values) ?? return Option.Some(first_err(values))
+        let ascending = false
+        if args.len() == 3 {
+            let ov = eval_node(wb, sheet, nodes, args[2], mut ctx)
+            let on = value_to_num(ov) ?? return Option.Some(err("#VALUE!"))
+            ascending = on != 0.0
+        }
+        let rank: u64 = 1
+        for i in 0..nums.len() {
+            if ascending && nums[i] < x { rank = rank + 1 }
+            if !ascending && nums[i] > x { rank = rank + 1 }
+        }
+        return Option.Some(Value.Num { v: rank.to_f64() })
+    }
+    if n == "OUTLIER" || n == "ISOUTLIER" {
+        if args.len() != 2 { return Option.Some(err("#VALUE!")) }
+        let v = eval_node(wb, sheet, nodes, args[0], mut ctx)
+        if v.is_err() { return Option.Some(v) }
+        let x = value_to_num(v) ?? return Option.Some(err("#VALUE!"))
+        let values = flatten_arg(wb, sheet, nodes, args[1], mut ctx)
+        let nums = numbers_of(values) ?? return Option.Some(first_err(values))
+        return Option.Some(Value.Bool { v: is_outlier(x, nums) })
+    }
+    if n == "MEDIAN" || n == "STDEV" || n == "STDDEV" {
+        if args.len() == 0 { return Option.Some(err("#VALUE!")) }
+        let values = flatten_args(wb, sheet, nodes, args, mut ctx)
+        let nums = numbers_of(values) ?? return Option.Some(first_err(values))
+        if nums.len() == 0 { return Option.Some(err("#DIV/0!")) }
+        if n == "MEDIAN" { return Option.Some(Value.Num { v: percentile_of(nums, 0.5) }) }
+        if nums.len() < 2 { return Option.Some(err("#DIV/0!")) }
+        let mean = sum_of(nums) / nums.len().to_f64()
+        let acc: f64 = 0.0
+        for i in 0..nums.len() { acc = acc + (nums[i] - mean) * (nums[i] - mean) }
+        return Option.Some(Value.Num { v: (acc / (nums.len() - 1).to_f64()).pow(0.5) })
+    }
+    if n == "PERCENTILE" {
+        if args.len() != 2 { return Option.Some(err("#VALUE!")) }
+        let values = flatten_arg(wb, sheet, nodes, args[0], mut ctx)
+        let nums = numbers_of(values) ?? return Option.Some(first_err(values))
+        let pv = eval_node(wb, sheet, nodes, args[1], mut ctx)
+        let p = value_to_num(pv) ?? return Option.Some(err("#VALUE!"))
+        if nums.len() == 0 || p < 0.0 || p > 1.0 { return Option.Some(err("#VALUE!")) }
+        return Option.Some(Value.Num { v: percentile_of(nums, p) })
+    }
+    Option.None
+}
+
+// ---------- arg helpers ----------
+
+fn arg_text(wb: Workbook, sheet: str, nodes: Vec<Node>, id: u64, mut ctx: EvalCtx) -> Option<str> {
+    let v = eval_node(wb, sheet, nodes, id, mut ctx)
+    if v.is_err() { return Option.None }
+    Option.Some(value_to_text(v))
+}
+
+fn text_fn(wb: Workbook, sheet: str, nodes: Vec<Node>, args: Vec<u64>, mut ctx: EvalCtx, kind: str) -> Value {
+    if args.len() != 1 { return err("#VALUE!") }
+    let s = arg_text(wb, sheet, nodes, args[0], mut ctx) ?? return err("#VALUE!")
+    let out = if kind == "trimall" { trim_all(s) }
+        else if kind == "title" { title_case(s) }
+        else if kind == "upper" { upper(s) }
+        else if kind == "lower" { lower_str(s) }
+        else if kind == "slug" { slugify(s) }
+        else { strip_html(s) }
+    Value.Text { v: move out }
+}
+
+fn valid_fn(wb: Workbook, sheet: str, nodes: Vec<Node>, args: Vec<u64>, mut ctx: EvalCtx, kind: str) -> Value {
+    if args.len() != 1 { return err("#VALUE!") }
+    let s = arg_text(wb, sheet, nodes, args[0], mut ctx) ?? return err("#VALUE!")
+    Value.Bool { v: is_valid_kind(s, kind) }
+}
+
+fn is_blank_value(v: Value) -> bool {
+    match v {
+        Value.Empty => true,
+        Value.Text { v: s } => s.trim().is_empty(),
+        _ => false,
+    }
+}
+
+fn nonblank_count(values: Vec<Value>) -> u64 {
+    let count: u64 = 0
+    for i in 0..values.len() {
+        if !is_blank_value(values[i]) && !values[i].is_err() { count = count + 1 }
+    }
+    count
+}
+
+/// Distinct non-blank keys, text case-insensitive + trimmed (pandas-ish).
+fn unique_keys(values: Vec<Value>) -> Vec<str> {
+    let keys: Vec<str> = []
+    let seen = Set.new<str>()
+    for i in 0..values.len() {
+        if is_blank_value(values[i]) || values[i].is_err() { continue }
+        let key: str = ""
+        match values[i] {
+            Value.Num { v } => { key.push("n:"); key.push(num_to_text(v)) },
+            Value.Bool { v } => key.push(if v { "b:TRUE" } else { "b:FALSE" }),
+            _ => { key.push("t:"); key.push(upper(trim_all(value_to_text(values[i])))) },
+        }
+        if !seen.contains(key) {
+            let _ = seen.insert(key.clone())
+            keys.push(move key)
+        }
+    }
+    keys
+}
+
+// ---------- text transforms ----------
+
+fn is_space_byte(c: u8) -> bool {
+    c == 32u8 || c == 9u8 || c == 10u8 || c == 13u8
+}
+
+fn lower_byte(c: u8) -> u8 {
+    if c >= 65u8 && c <= 90u8 { c + 32u8 } else { c }
+}
+
+pub fn lower_str(s: str) -> str {
+    let needs = false
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c >= 65u8 && c <= 90u8 { needs = true; break }
+    }
+    if !needs { return s.clone() }
+    let b = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() { b.push_byte(lower_byte(s.byte(i))) }
+    b.to_str() ?? s.clone()
+}
+
+/// Case-insensitive suffix test without lower-casing the whole string.
+fn ends_with_ci(s: str, suffix: str) -> bool {
+    if s.len() < suffix.len() { return false }
+    eq_ignore_case(s[s.len() - suffix.len()..s.len()], suffix)
+}
+
+/// Collapse every whitespace run to one space and trim ends.
+pub fn trim_all(s: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(s.len())
+    let pending_space = false
+    let wrote = false
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if is_space_byte(c) {
+            if wrote { pending_space = true }
+        } else {
+            if pending_space { b.push_byte(32u8); pending_space = false }
+            b.push_byte(c)
+            wrote = true
+        }
+    }
+    b.to_str() ?? s.clone()
+}
+
+pub fn title_case(s: str) -> str {
+    // Single pass: whitespace collapse/trim (trim_all) fused with casing,
+    // so no intermediate string. Word-start rule matches the two-pass
+    // version: a collapsed space or other non-digit separator starts a word.
+    let b = std.bytes.Bytes.with_capacity(s.len())
+    let word_start = true
+    let pending_space = false
+    let wrote = false
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if is_space_byte(c) {
+            if wrote { pending_space = true }
+        } else {
+            if pending_space {
+                b.push_byte(32u8)
+                pending_space = false
+                word_start = true
+            }
+            if is_alpha(c) {
+                b.push_byte(if word_start { upper_byte(c) } else { lower_byte(c) })
+                word_start = false
+            } else {
+                b.push_byte(c)
+                word_start = !is_digit(c)
+            }
+            wrote = true
+        }
+    }
+    b.to_str() ?? s.clone()
+}
+
+fn slugify(s: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(s.len())
+    let pending_dash = false
+    let wrote = false
+    for i in 0..s.len() {
+        let c = lower_byte(s.byte(i))
+        if is_alpha(c) || is_digit(c) {
+            if pending_dash && wrote { b.push_byte(45u8) }
+            pending_dash = false
+            b.push_byte(c)
+            wrote = true
+        } else if wrote {
+            pending_dash = true
+        }
+    }
+    b.to_str() ?? ""
+}
+
+fn strip_html(s: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(s.len())
+    let in_tag = false
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c == 60u8 { in_tag = true; b.push_byte(32u8) }
+        else if c == 62u8 { in_tag = false }
+        else if !in_tag { b.push_byte(c) }
+    }
+    trim_all(b.to_str() ?? s.clone())
+}
+
+fn digits_only(s: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        if is_digit(s.byte(i)) { b.push_byte(s.byte(i)) }
+    }
+    b.to_str() ?? ""
+}
+
+fn letters_only(s: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(s.len())
+    let pending_space = false
+    let wrote = false
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if is_alpha(c) || c >= 128u8 {
+            if pending_space && wrote { b.push_byte(32u8) }
+            pending_space = false
+            b.push_byte(c)
+            wrote = true
+        } else if wrote {
+            pending_space = true
+        }
+    }
+    b.to_str() ?? ""
+}
+
+// ---------- extract / validate ----------
+
+fn extract_fn(wb: Workbook, sheet: str, nodes: Vec<Node>, args: Vec<u64>, mut ctx: EvalCtx, kind: str) -> Value {
+    if args.len() == 0 { return err("#VALUE!") }
+    let s = arg_text(wb, sheet, nodes, args[0], mut ctx) ?? return err("#VALUE!")
+    if kind == "email" { return Value.Text { v: extract_email(s) } }
+    if kind == "phone" {
+        let found = extract_phone_raw(s)
+        let norm = normalize_phone_in(found)
+        if !norm.is_empty() { return Value.Text { v: move norm } }
+        return Value.Text { v: move found }
+    }
+    if kind == "number" {
+        let num = extract_number(s) ?? return err("#VALUE!")
+        return Value.Num { v: num }
+    }
+    if kind == "letters" { return Value.Text { v: letters_only(s) } }
+    if kind == "digits" { return Value.Text { v: digits_only(s) } }
+    err("#VALUE!")
+}
+
+fn is_email_char(c: u8) -> bool {
+    is_alpha(c) || is_digit(c) || c == 46u8 || c == 95u8 || c == 37u8 || c == 43u8 || c == 45u8
+}
+
+pub fn extract_email(s: str) -> str {
+    for i in 0..s.len() {
+        if s.byte(i) != 64u8 { continue }
+        let start = i
+        while start > 0 && is_email_char(s.byte(start - 1)) { start = start - 1 }
+        let end = i + 1
+        while end < s.len() && (is_email_char(s.byte(end))) { end = end + 1 }
+        while end > i + 1 && s.byte(end - 1) == 46u8 { end = end - 1 }
+        let candidate: str = s[start..end].clone()
+        if is_valid_email(candidate) { return lower_str(candidate) }
+    }
+    ""
+}
+
+pub fn is_valid_email(s: str) -> bool {
+    let t = s.trim()
+    if t.len() < 5 || t.contains(" ") { return false }
+    let at = t.find("@") ?? return false
+    if at == 0 || at + 3 >= t.len() { return false }
+    let rest: str = t[at + 1..t.len()].clone()
+    if rest.contains("@") { return false }
+    let dot = rest.find(".") ?? return false
+    if dot == 0 || dot + 2 >= rest.len() { return false }
+    for i in 0..t.len() {
+        let c = t.byte(i)
+        if !(is_email_char(c) || c == 64u8) { return false }
+    }
+    true
+}
+
+/// Longest run of phone-ish chars (digits, +, spaces, -, parens) with >=7 digits.
+fn extract_phone_raw(s: str) -> str {
+    let best: str = ""
+    let best_digits: u64 = 0
+    let i: u64 = 0
+    while i < s.len() {
+        let c = s.byte(i)
+        if is_digit(c) || c == 43u8 {
+            let start = i
+            let digits: u64 = 0
+            while i < s.len() {
+                let d = s.byte(i)
+                if is_digit(d) { digits = digits + 1; i = i + 1 }
+                else if d == 32u8 || d == 45u8 || d == 40u8 || d == 41u8 || d == 43u8 { i = i + 1 }
+                else { break }
+            }
+            if digits >= 7 && digits > best_digits {
+                best_digits = digits
+                best = s[start..i].trim().clone()
+            }
+        } else {
+            i = i + 1
+        }
+    }
+    best
+}
+
+/// Indian mobile -> +91XXXXXXXXXX, "" if not a plausible IN mobile.
+pub fn normalize_phone_in(s: str) -> str {
+    let d = digits_only(s)
+    let start: u64 = 0
+    if d.len() == 10 { start = 0 }
+    else if d.len() == 11 && d.starts_with("0") { start = 1 }
+    else if d.len() == 12 && d.starts_with("91") { start = 2 }
+    else if d.len() == 13 && d.starts_with("091") { start = 3 }
+    else { return "" }
+    let first = d.byte(start)
+    if first < 54u8 || first > 57u8 { return "" }
+    let out: str = "+91"
+    out.push(d[start..start + 10])
+    out
+}
+
+fn extract_number(s: str) -> Option<f64> {
+    let i: u64 = 0
+    while i < s.len() {
+        let c = s.byte(i)
+        let starts = is_digit(c)
+            || (c == 45u8 && i + 1 < s.len() && is_digit(s.byte(i + 1)))
+            || (c == 46u8 && i + 1 < s.len() && is_digit(s.byte(i + 1)))
+        if starts {
+            let start = i
+            if c == 45u8 { i = i + 1 }
+            let seen_dot = false
+            while i < s.len() {
+                let d = s.byte(i)
+                if is_digit(d) || d == 44u8 { i = i + 1 }
+                else if d == 46u8 && !seen_dot { seen_dot = true; i = i + 1 }
+                else { break }
+            }
+            let raw: str = s[start..i].clone()
+            let cleaned = if raw.contains(",") { raw.replace(",", "") } else { raw }
+            let n = std.num.parse_f64(cleaned.trim()) ?? return Option.None
+            return Option.Some(n)
+        }
+        i = i + 1
+    }
+    Option.None
+}
+
+/// Money text -> number: strips currency symbols/words/commas/spaces,
+/// "(1,200)" = -1200, suffix L/lakh = x100000, Cr/crore = x10000000, k = x1000.
+pub fn parse_money(s: str) -> Option<f64> {
+    let t = trim_all(s)
+    if t.is_empty() { return Option.None }
+    let mult: f64 = 1.0
+    if ends_with_ci(t, "crore") || ends_with_ci(t, "cr") { mult = 10000000.0 }
+    else if ends_with_ci(t, "lakh") || ends_with_ci(t, "lac") { mult = 100000.0 }
+    else if ends_with_ci(t, "l") && t.len() > 1 && is_digit(t.byte(t.len() - 2)) { mult = 100000.0 }
+    else if ends_with_ci(t, "k") && t.len() > 1 && is_digit(t.byte(t.len() - 2)) { mult = 1000.0 }
+    let negative = t.starts_with("(") && t.ends_with(")")
+    let b = std.bytes.Bytes.with_capacity(t.len())
+    let seen_dot = false
+    let seen_digit = false
+    for i in 0..t.len() {
+        let c = t.byte(i)
+        if is_digit(c) { b.push_byte(c); seen_digit = true }
+        else if c == 46u8 && !seen_dot && seen_digit { b.push_byte(c); seen_dot = true }
+        else if c == 45u8 && !seen_digit { b.push_byte(c) }
+    }
+    if !seen_digit { return Option.None }
+    let text = b.to_str() ?? return Option.None
+    let n = std.num.parse_f64(text) ?? return Option.None
+    let signed = if negative && n > 0.0 { 0.0 - n } else { n }
+    Option.Some(signed * mult)
+}
+
+/// Indian digit grouping: 1234567 -> "12,34,567".
+pub fn format_inr(x: f64) -> str {
+    let neg = x < 0.0
+    let ax = x.abs()
+    let whole = ax.floor()
+    let frac = ax - whole
+    let cents: u64 = 0
+    if frac > 0.0005 {
+        cents = (frac * 100.0 + 0.5).floor().to_u64()
+        if cents >= 100 {
+            whole = whole + 1.0
+            cents = 0
+        }
+    }
+    let digits = num_to_text(whole)
+    let out: str = ""
+    let n = digits.len()
+    for i in 0..n {
+        let remaining = n - i
+        if i > 0 && (remaining == 3 || (remaining > 3 && remaining % 2 == 1)) { out.push(",") }
+        out.push(digits[i..i + 1])
+    }
+    if cents > 0 {
+        out.push(".")
+        if cents < 10 { out.push("0") }
+        std.text.push_u64(mut out, cents)
+    }
+    if neg { let signed: str = "-"; signed.push(out); return signed }
+    out
+}
+
+fn month_number(name: str) -> u64 {
+    let m = lower_str(name)
+    if m.starts_with("jan") { return 1 }
+    if m.starts_with("feb") { return 2 }
+    if m.starts_with("mar") { return 3 }
+    if m.starts_with("apr") { return 4 }
+    if m.starts_with("may") { return 5 }
+    if m.starts_with("jun") { return 6 }
+    if m.starts_with("jul") { return 7 }
+    if m.starts_with("aug") { return 8 }
+    if m.starts_with("sep") { return 9 }
+    if m.starts_with("oct") { return 10 }
+    if m.starts_with("nov") { return 11 }
+    if m.starts_with("dec") { return 12 }
+    0
+}
+
+fn days_in_month(year: u64, month: u64) -> u64 {
+    if month == 2 {
+        let leap = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0
+        return if leap { 29 } else { 28 }
+    }
+    if month == 4 || month == 6 || month == 9 || month == 11 { return 30 }
+    31
+}
+
+fn iso_date(year: u64, month: u64, day: u64) -> str {
+    if year < 1900 || year > 2100 || month < 1 || month > 12 { return "" }
+    if day < 1 || day > days_in_month(year, month) { return "" }
+    let out: str = ""
+    std.text.push_u64(mut out, year)
+    out.push("-")
+    if month < 10 { out.push("0") }
+    std.text.push_u64(mut out, month)
+    out.push("-")
+    if day < 10 { out.push("0") }
+    std.text.push_u64(mut out, day)
+    out
+}
+
+fn parse_u64_text(s: str) -> Option<u64> {
+    let t = s.trim()
+    if t.is_empty() { return Option.None }
+    for i in 0..t.len() {
+        if !is_digit(t.byte(i)) { return Option.None }
+    }
+    let n = std.num.parse_u64(t) ?? return Option.None
+    Option.Some(n)
+}
+
+/// Messy date -> ISO yyyy-mm-dd ("" if invalid). Accepts yyyy-mm-dd,
+/// dd/mm/yyyy, dd-mm-yyyy, dd.mm.yyyy, "12 Jan 2026", "Jan 12, 2026".
+/// Slash dates are day-first (India), unless day > 12 forces the swap.
+pub fn parse_date_iso(s: str) -> str {
+    let t = trim_all(s)
+    if t.is_empty() { return "" }
+    // Month-name forms (only when letters are present)
+    let has_alpha = false
+    for i in 0..t.len() {
+        if is_alpha(t.byte(i)) { has_alpha = true }
+    }
+    if has_alpha {
+    let words = t.replace(",", " ").split(" ")
+    let nums: Vec<u64> = []
+    let month: u64 = 0
+    for i in 0..words.len() {
+        if words[i].is_empty() { continue }
+        let m = month_number(words[i])
+        if m > 0 && !is_digit(words[i].byte(0)) { month = m; continue }
+        let n = parse_u64_text(words[i]) ?? return ""
+        nums.push(n)
+    }
+    if month > 0 {
+        if nums.len() != 2 { return "" }
+        let day = if nums[0] > 31 { nums[1] } else { nums[0] }
+        let year = if nums[0] > 31 { nums[0] } else { nums[1] }
+        return iso_date(year, month, day)
+    }
+    }
+    // Numeric separated forms
+    let sep: u8 = 0
+    for i in 0..t.len() {
+        let c = t.byte(i)
+        if c == 47u8 || c == 45u8 || c == 46u8 { sep = c; break }
+    }
+    if sep == 0 { return "" }
+    let sep_str = if sep == 47u8 { "/" } else if sep == 45u8 { "-" } else { "." }
+    let parts = t.split(sep_str)
+    if parts.len() != 3 { return "" }
+    let a = parse_u64_text(parts[0]) ?? return ""
+    let b = parse_u64_text(parts[1]) ?? return ""
+    let c = parse_u64_text(parts[2]) ?? return ""
+    if parts[0].trim().len() == 4 { return iso_date(a, b, c) }
+    let year = if c < 100 { 2000 + c } else { c }
+    if a > 12 && b <= 12 { return iso_date(year, b, a) }
+    if a <= 12 && b > 12 { return iso_date(year, a, b) }
+    iso_date(year, b, a)
+}
+
+pub fn is_valid_pan(s: str) -> bool {
+    let t = upper(s.trim())
+    if t.len() != 10 { return false }
+    for i in 0..5 {
+        if !is_alpha(t.byte(i)) { return false }
+    }
+    // 4th char = holder type
+    let holder = t.byte(3)
+    if !(holder == 80u8 || holder == 67u8 || holder == 72u8 || holder == 70u8
+        || holder == 65u8 || holder == 84u8 || holder == 66u8 || holder == 76u8
+        || holder == 74u8 || holder == 71u8) { return false }
+    for i in 5..9 {
+        if !is_digit(t.byte(i)) { return false }
+    }
+    is_alpha(t.byte(9))
+}
+
+/// GSTIN structure: 2-digit state + PAN + entity char + Z + checksum char.
+/// (Structure only; checksum digit is not verified.)
+pub fn is_valid_gstin(s: str) -> bool {
+    let t = upper(s.trim())
+    if t.len() != 15 { return false }
+    if !is_digit(t.byte(0)) || !is_digit(t.byte(1)) { return false }
+    let state = parse_u64_text(t[0..2].clone()) ?? return false
+    if state < 1 || state > 38 { return false }
+    if !is_valid_pan(t[2..12].clone()) { return false }
+    let entity = t.byte(12)
+    if !(is_digit(entity) || is_alpha(entity)) { return false }
+    if t.byte(13) != 90u8 { return false }
+    is_digit(t.byte(14)) || is_alpha(t.byte(14))
+}
+
+fn is_valid_kind(s: str, kind: str) -> bool {
+    if kind == "email" { return is_valid_email(s) }
+    if kind == "phone" { return !normalize_phone_in(s).is_empty() }
+    if kind == "date" { return !parse_date_iso(s).is_empty() }
+    if kind == "pan" { return is_valid_pan(s) }
+    if kind == "gst" || kind == "gstin" { return is_valid_gstin(s) }
+    if kind == "number" { return parse_money(s).is_some() }
+    if kind == "url" {
+        let t = lower_str(s.trim())
+        return (t.starts_with("http://") || t.starts_with("https://")) && t.contains(".")
+    }
+    false
+}
+
+// ---------- split ----------
+
+fn split_parts(s: str, delim: str) -> Vec<str> {
+    if delim.is_empty() { return [s.clone()] }
+    s.split(delim)
+}
+
+fn fn_split(wb: Workbook, sheet: str, nodes: Vec<Node>, args: Vec<u64>, mut ctx: EvalCtx) -> Value {
+    if args.len() < 1 || args.len() > 3 { return err("#VALUE!") }
+    let s = arg_text(wb, sheet, nodes, args[0], mut ctx) ?? return err("#VALUE!")
+    let delim: str = ","
+    if args.len() >= 2 {
+        delim = arg_text(wb, sheet, nodes, args[1], mut ctx) ?? return err("#VALUE!")
+    }
+    let index: f64 = 1.0
+    if args.len() == 3 {
+        let iv = eval_node(wb, sheet, nodes, args[2], mut ctx)
+        index = value_to_num(iv) ?? return err("#VALUE!")
+    }
+    let parts = split_parts(s, delim)
+    let pos = if index < 0.0 { parts.len().to_f64() + index + 1.0 } else { index }
+    if pos < 1.0 || pos > parts.len().to_f64() { return Value.Text { v: "" } }
+    Value.Text { v: parts[pos.floor().to_u64() - 1].trim().clone() }
+}
+
+fn fn_splitcount(wb: Workbook, sheet: str, nodes: Vec<Node>, args: Vec<u64>, mut ctx: EvalCtx) -> Value {
+    if args.len() < 1 || args.len() > 2 { return err("#VALUE!") }
+    let s = arg_text(wb, sheet, nodes, args[0], mut ctx) ?? return err("#VALUE!")
+    let delim: str = ","
+    if args.len() == 2 {
+        delim = arg_text(wb, sheet, nodes, args[1], mut ctx) ?? return err("#VALUE!")
+    }
+    if s.trim().is_empty() { return Value.Num { v: 0.0 } }
+    Value.Num { v: split_parts(s, delim).len().to_f64() }
+}
+
+// ---------- conditional aggregates / groupby ----------
+
+fn criteria_match(cell: Value, criteria: Value) -> bool {
+    match criteria {
+        Value.Num { .. } => values_equal(cell, criteria),
+        Value.Bool { .. } => values_equal(cell, criteria),
+        Value.Text { v: raw } => {
+            let t = raw.trim()
+            let ops = [">=", "<=", "<>", ">", "<", "="]
+            for i in 0..ops.len() {
+                if t.starts_with(ops[i]) {
+                    let rest: str = t[ops[i].len()..t.len()].trim().clone()
+                    let rhs_num = std.num.parse_f64(rest) ?? {
+                        let cmp = compare_values(cell, Value.Text { v: rest.clone() })
+                        return match ops[i] {
+                            ">=" => cmp >= 0,
+                            "<=" => cmp <= 0,
+                            "<>" => cmp != 0,
+                            ">" => cmp > 0,
+                            "<" => cmp < 0,
+                            _ => cmp == 0,
+                        }
+                    }
+                    let lhs = value_to_num(cell) ?? return false
+                    return match ops[i] {
+                        ">=" => lhs >= rhs_num,
+                        "<=" => lhs <= rhs_num,
+                        "<>" => lhs != rhs_num,
+                        ">" => lhs > rhs_num,
+                        "<" => lhs < rhs_num,
+                        _ => lhs == rhs_num,
+                    }
+                }
+            }
+            if t.starts_with("*") && t.ends_with("*") && t.len() > 2 {
+                let needle: str = t[1..t.len() - 1].clone()
+                return upper(value_to_text(cell)).contains(upper(needle))
+            }
+            if t.ends_with("*") && t.len() > 1 {
+                let needle: str = t[0..t.len() - 1].clone()
+                return upper(value_to_text(cell)).starts_with(upper(needle))
+            }
+            if t.starts_with("*") && t.len() > 1 {
+                let needle: str = t[1..t.len()].clone()
+                return upper(value_to_text(cell)).ends_with(upper(needle))
+            }
+            values_equal(cell, Value.Text { v: t.clone() })
+        },
+        _ => values_equal(cell, criteria),
+    }
+}
+
+fn fn_conditional(wb: Workbook, sheet: str, nodes: Vec<Node>, n: str, args: Vec<u64>, mut ctx: EvalCtx) -> Value {
+    if args.len() < 2 || args.len() > 3 { return err("#VALUE!") }
+    let keys = flatten_arg(wb, sheet, nodes, args[0], mut ctx)
+    let criteria = eval_node(wb, sheet, nodes, args[1], mut ctx)
+    if criteria.is_err() { return criteria }
+    let values = if args.len() == 3 {
+        flatten_arg(wb, sheet, nodes, args[2], mut ctx)
+    } else {
+        keys.clone()
+    }
+    let total: f64 = 0.0
+    let count: u64 = 0
+    let limit = std.num.min(keys.len(), values.len())
+    for i in 0..limit {
+        if keys[i].is_err() { return keys[i].clone() }
+        if !criteria_match(keys[i], criteria) { continue }
+        if n == "COUNTIF" {
+            count = count + 1
+            continue
+        }
+        if values[i].is_err() { return values[i].clone() }
+        let num = value_to_num(values[i]) ?? continue
+        total = total + num
+        count = count + 1
+    }
+    if n == "COUNTIF" { return Value.Num { v: count.to_f64() } }
+    if n == "AVERAGEIF" || n == "AVGIF" {
+        if count == 0 { return err("#DIV/0!") }
+        return Value.Num { v: total / count.to_f64() }
+    }
+    Value.Num { v: total }
+}
+
+/// GROUPBY(keys, values, "sum"|"count"|"avg"|"min"|"max", key) — pivot cell.
+fn fn_groupby(wb: Workbook, sheet: str, nodes: Vec<Node>, args: Vec<u64>, mut ctx: EvalCtx) -> Value {
+    if args.len() != 4 { return err("#VALUE!") }
+    let keys = flatten_arg(wb, sheet, nodes, args[0], mut ctx)
+    let values = flatten_arg(wb, sheet, nodes, args[1], mut ctx)
+    let agg = arg_text(wb, sheet, nodes, args[2], mut ctx) ?? return err("#VALUE!")
+    let want = eval_node(wb, sheet, nodes, args[3], mut ctx)
+    if want.is_err() { return want }
+    let mode = lower_str(agg.trim())
+    let total: f64 = 0.0
+    let count: u64 = 0
+    let best: f64 = 0.0
+    let limit = std.num.min(keys.len(), values.len())
+    for i in 0..limit {
+        if !values_equal(keys[i], want) { continue }
+        if mode == "count" {
+            count = count + 1
+            continue
+        }
+        let num = value_to_num(values[i]) ?? continue
+        count = count + 1
+        total = total + num
+        if count == 1 || (mode == "min" && num < best) || (mode == "max" && num > best) {
+            best = num
+        }
+    }
+    if mode == "count" { return Value.Num { v: count.to_f64() } }
+    if mode == "sum" { return Value.Num { v: total } }
+    if count == 0 { return err("#DIV/0!") }
+    if mode == "avg" || mode == "average" || mode == "mean" {
+        return Value.Num { v: total / count.to_f64() }
+    }
+    if mode == "min" || mode == "max" { return Value.Num { v: best } }
+    err("#VALUE!")
+}
+
+// ---------- stats ----------
+
+fn sum_of(nums: Vec<f64>) -> f64 {
+    let total: f64 = 0.0
+    for i in 0..nums.len() { total = total + nums[i] }
+    total
+}
+
+fn qsort_f64(mut arr: Vec<f64>, start_lo: u64, start_hi: u64) {
+    let lo = start_lo
+    let hi = start_hi
+    while hi > lo + 1 {
+        let mid = lo + (hi - lo) / 2
+        let a = arr[lo]
+        let b = arr[mid]
+        let c = arr[hi - 1]
+        let pivot = if a < b {
+            if b < c { b } else if a < c { c } else { a }
+        } else {
+            if a < c { a } else if b < c { c } else { b }
+        }
+        let i = lo
+        let j = hi - 1
+        while i <= j {
+            while i < hi && arr[i] < pivot { i = i + 1 }
+            while j > lo && pivot < arr[j] { j = j - 1 }
+            if i <= j {
+                let tmp = arr[i]
+                arr[i] = arr[j]
+                arr[j] = tmp
+                i = i + 1
+                if j == 0 { break }
+                j = j - 1
+            }
+        }
+        let left_hi = j + 1
+        let left_len = if left_hi > lo { left_hi - lo } else { 0 }
+        let right_len = if hi > i { hi - i } else { 0 }
+        if left_len < right_len {
+            if left_len > 1 { qsort_f64(mut arr, lo, left_hi) }
+            lo = i
+        } else {
+            if right_len > 1 { qsort_f64(mut arr, i, hi) }
+            hi = left_hi
+        }
+    }
+}
+
+fn sorted_nums(nums: Vec<f64>) -> Vec<f64> {
+    let out = nums.clone()
+    if out.len() > 1 { qsort_f64(mut out, 0, out.len()) }
+    out
+}
+
+fn percentile_sorted(sorted: Vec<f64>, p: f64) -> f64 {
+    if sorted.len() == 0 { return 0.0 }
+    let pos = p * (sorted.len() - 1).to_f64()
+    let lo = pos.floor().to_u64()
+    let hi = std.num.min(lo + 1, sorted.len() - 1)
+    let frac = pos - lo.to_f64()
+    sorted[lo] + (sorted[hi] - sorted[lo]) * frac
+}
+
+fn percentile_of(nums: Vec<f64>, p: f64) -> f64 {
+    if nums.len() == 0 { return 0.0 }
+    let sorted = sorted_nums(nums)
+    percentile_sorted(sorted, p)
+}
+
+/// Tukey IQR fences (1.5 x IQR), pandas boxplot rule (single O(N log N) sort).
+fn is_outlier(x: f64, nums: Vec<f64>) -> bool {
+    if nums.len() < 4 { return false }
+    let sorted = sorted_nums(nums)
+    let q1 = percentile_sorted(sorted, 0.25)
+    let q3 = percentile_sorted(sorted, 0.75)
+    let iqr = q3 - q1
+    x < q1 - 1.5 * iqr || x > q3 + 1.5 * iqr
+}
+
+// ---------- mini regex (subset) ----------
+// Literals, ., \d \D \w \W \s \S, [set] [^set] ranges, * + ?,
+// ^ $ anchors, (groups) with $1..$9 / $& in REGEXREPLACE replacement.
+
+struct ReAtom {
+    kind: u64,      // 0 literal, 1 any, 2 class, 3 group-open, 4 group-close, 5 anchor-start, 6 anchor-end
+    ch: u8,
+    set: Vec<u8>,   // expanded class members (for kind 2)
+    negate: bool,
+    quant: u8,      // 0 one, 42 *, 43 +, 63 ?
+    group: u64,     // group id for kind 3/4
+}
+
+fn re_class_set(code: u8) -> (Vec<u8>, bool) {
+    let set: Vec<u8> = []
+    if code == 100u8 || code == 68u8 {
+        for c in 48..58 { set.push(c.to_u8()) }
+        return (move set, code == 68u8)
+    }
+    if code == 115u8 || code == 83u8 {
+        set.push(32u8); set.push(9u8); set.push(10u8); set.push(13u8)
+        return (move set, code == 83u8)
+    }
+    for c in 48..58 { set.push(c.to_u8()) }
+    for c in 65..91 { set.push(c.to_u8()) }
+    for c in 97..123 { set.push(c.to_u8()) }
+    set.push(95u8)
+    (move set, code == 87u8)
+}
+
+fn re_parse(pat: str) -> Vec<ReAtom> {
+    let atoms: Vec<ReAtom> = []
+    if pat.len() > 512 { return atoms }
+    let groups: u64 = 0
+    let open_stack: Vec<u64> = []
+    let i: u64 = 0
+    while i < pat.len() {
+        if atoms.len() >= 128 { return [] }
+        let c = pat.byte(i)
+        if c == 42u8 || c == 43u8 || c == 63u8 {
+            if atoms.len() > 0 { atoms[atoms.len() - 1].quant = c }
+            i = i + 1
+            continue
+        }
+        if c == 40u8 {
+            if groups >= 16 { return [] }
+            groups = groups + 1
+            open_stack.push(groups)
+            atoms.push(move ReAtom { kind: 3, ch: 0u8, set: [], negate: false, quant: 0u8, group: groups })
+            i = i + 1
+            continue
+        }
+        if c == 41u8 {
+            let g = open_stack.pop() ?? 0
+            atoms.push(move ReAtom { kind: 4, ch: 0u8, set: [], negate: false, quant: 0u8, group: g })
+            i = i + 1
+            continue
+        }
+        if c == 94u8 && i == 0 {
+            atoms.push(move ReAtom { kind: 5, ch: 0u8, set: [], negate: false, quant: 0u8, group: 0 })
+            i = i + 1
+            continue
+        }
+        if c == 36u8 && i + 1 == pat.len() {
+            atoms.push(move ReAtom { kind: 6, ch: 0u8, set: [], negate: false, quant: 0u8, group: 0 })
+            i = i + 1
+            continue
+        }
+        if c == 46u8 {
+            atoms.push(move ReAtom { kind: 1, ch: 0u8, set: [], negate: false, quant: 0u8, group: 0 })
+            i = i + 1
+            continue
+        }
+        if c == 92u8 && i + 1 < pat.len() {
+            let code = pat.byte(i + 1)
+            if code == 100u8 || code == 68u8 || code == 119u8 || code == 87u8 || code == 115u8 || code == 83u8 {
+                let cls = re_class_set(code)
+                atoms.push(move ReAtom { kind: 2, ch: 0u8, set: move cls.0, negate: cls.1, quant: 0u8, group: 0 })
+            } else {
+                atoms.push(move ReAtom { kind: 0, ch: code, set: [], negate: false, quant: 0u8, group: 0 })
+            }
+            i = i + 2
+            continue
+        }
+        if c == 91u8 {
+            let set: Vec<u8> = []
+            let negate = false
+            i = i + 1
+            if i < pat.len() && pat.byte(i) == 94u8 { negate = true; i = i + 1 }
+            while i < pat.len() && pat.byte(i) != 93u8 {
+                if pat.byte(i) == 92u8 && i + 1 < pat.len() {
+                    let code = pat.byte(i + 1)
+                    if code == 100u8 || code == 119u8 || code == 115u8 {
+                        let cls = re_class_set(code)
+                        for k in 0..cls.0.len() { set.push(cls.0[k]) }
+                    } else {
+                        set.push(code)
+                    }
+                    i = i + 2
+                } else if i + 2 < pat.len() && pat.byte(i + 1) == 45u8 && pat.byte(i + 2) != 93u8 {
+                    let lo = pat.byte(i).to_u64()
+                    let hi = pat.byte(i + 2).to_u64()
+                    let v = lo
+                    while v <= hi { set.push(v.to_u8()); v = v + 1 }
+                    i = i + 3
+                } else {
+                    set.push(pat.byte(i))
+                    i = i + 1
+                }
+            }
+            if i < pat.len() { i = i + 1 }
+            atoms.push(move ReAtom { kind: 2, ch: 0u8, set: move set, negate, quant: 0u8, group: 0 })
+            continue
+        }
+        atoms.push(move ReAtom { kind: 0, ch: c, set: [], negate: false, quant: 0u8, group: 0 })
+        i = i + 1
+    }
+    atoms
+}
+
+fn re_atom_matches(atom: ReAtom, c: u8) -> bool {
+    if atom.kind == 1 { return c != 10u8 }
+    if atom.kind == 0 { return atom.ch == c }
+    if atom.kind == 2 {
+        let found = false
+        for i in 0..atom.set.len() {
+            if atom.set[i] == c { found = true }
+        }
+        return if atom.negate { !found } else { found }
+    }
+    false
+}
+
+/// Backtracking match of atoms[ai..] at s[pos..]; group spans in caps
+/// as (start,end) pairs, end = u64 max while open. Returns end pos or .None.
+/// Bounded by a 50,000-step budget to prevent catastrophic backtracking (ReDoS).
+fn re_match(s: str, atoms: Vec<ReAtom>, ai: u64, pos: u64, caps: Vec<(u64, u64)>, mut steps: u64) -> Option<(u64, Vec<(u64, u64)>)> {
+    if steps >= 50000 || ai > 128 { return Option.None }
+    steps = steps + 1
+    if ai >= atoms.len() { return Option.Some((pos, caps.clone())) }
+    let atom = atoms[ai]
+    if atom.kind == 5 {
+        if pos != 0 { return Option.None }
+        return re_match(s, atoms, ai + 1, pos, caps, mut steps)
+    }
+    if atom.kind == 6 {
+        if pos != s.len() { return Option.None }
+        return re_match(s, atoms, ai + 1, pos, caps, mut steps)
+    }
+    if atom.kind == 3 {
+        let next = caps.clone()
+        while next.len() <= atom.group { next.push((0, 0)) }
+        next[atom.group] = (pos, 18446744073709551615)
+        return re_match(s, atoms, ai + 1, pos, next, mut steps)
+    }
+    if atom.kind == 4 {
+        let next = caps.clone()
+        while next.len() <= atom.group { next.push((0, 0)) }
+        next[atom.group] = (next[atom.group].0, pos)
+        return re_match(s, atoms, ai + 1, pos, next, mut steps)
+    }
+    let min_count: u64 = if atom.quant == 42u8 || atom.quant == 63u8 { 0 } else { 1 }
+    let max_count: u64 = if atom.quant == 63u8 || atom.quant == 0u8 { 1 } else { s.len() - pos }
+    let count: u64 = 0
+    while count < max_count && pos + count < s.len() && re_atom_matches(atom, s.byte(pos + count)) {
+        count = count + 1
+    }
+    if count < min_count { return Option.None }
+    let take = count
+    loop {
+        if take >= min_count {
+            let hit = re_match(s, atoms, ai + 1, pos + take, caps, mut steps)
+            if hit is Option.Some(_) { return hit }
+            if steps >= 50000 { return Option.None }
+        }
+        if take == 0 || take <= min_count { break }
+        take = take - 1
+    }
+    Option.None
+}
+
+/// (found, start, end, caps) of first match.
+fn regex_find_full(s: str, pat: str) -> (bool, u64, u64, Vec<(u64, u64)>) {
+    let atoms = re_parse(pat)
+    let steps: u64 = 0
+    for start in 0..=s.len() {
+        if steps >= 50000 { break }
+        let caps: Vec<(u64, u64)> = [(start, start)]
+        let hit = re_match(s, atoms, 0, start, caps, mut steps)
+        if hit is Option.Some(pair) {
+            let end = pair.0
+            let out_caps = pair.1.clone()
+            if out_caps.len() > 0 { out_caps[0] = (start, end) }
+            return (true, start, end, move out_caps)
+        }
+        if atoms.len() > 0 && atoms[0].kind == 5 { break }
+    }
+    (false, 0, 0, [])
+}
+
+fn regex_find(s: str, pat: str) -> (bool, u64, u64) {
+    let m = regex_find_full(s, pat)
+    (m.0, m.1, m.2)
+}
+
+pub fn regex_replace(s: str, pat: str, replacement: str) -> str {
+    let atoms = re_parse(pat)
+    if atoms.len() == 0 { return s.clone() }
+    let out: str = ""
+    let pos: u64 = 0
+    let steps: u64 = 0
+    while pos <= s.len() {
+        let found = false
+        let m_start = pos
+        let m_end = pos
+        let m_caps: Vec<(u64, u64)> = []
+        let start = pos
+        while start <= s.len() {
+            if steps >= 50000 { break }
+            let caps: Vec<(u64, u64)> = [(start, start)]
+            let hit = re_match(s, atoms, 0, start, caps, mut steps)
+            if hit is Option.Some(pair) {
+                found = true
+                m_start = start
+                m_end = pair.0
+                m_caps = pair.1.clone()
+                if m_caps.len() > 0 { m_caps[0] = (start, m_end) }
+                break
+            }
+            if atoms[0].kind == 5 { break }
+            start = start + 1
+        }
+        if !found {
+            out.push(s[pos..s.len()].clone())
+            break
+        }
+        out.push(s[pos..m_start].clone())
+        // expand $1..$9, $&, $$ in replacement
+        let i: u64 = 0
+        while i < replacement.len() {
+            let c = replacement.byte(i)
+            if c == 36u8 && i + 1 < replacement.len() {
+                let d = replacement.byte(i + 1)
+                if d == 36u8 {
+                    out.push("$")
+                    i = i + 2
+                    continue
+                }
+                if d == 38u8 {
+                    out.push(s[m_start..m_end].clone())
+                    i = i + 2
+                    continue
+                }
+                if is_digit(d) {
+                    let g = (d - 48u8).to_u64()
+                    if g < m_caps.len() && m_caps[g].1 != 18446744073709551615 {
+                        out.push(s[m_caps[g].0..m_caps[g].1].clone())
+                    }
+                    i = i + 2
+                    continue
+                }
+            }
+            out.push(replacement[i..i + 1].clone())
+            i = i + 1
+        }
+        if out.len() > 32767 { return out[0..32767].clone() }
+        if m_end == m_start {
+            if m_end < s.len() { out.push(s[m_end..m_end + 1].clone()) }
+            pos = m_end + 1
+        } else {
+            pos = m_end
+        }
+        if atoms[0].kind == 5 { 
+            if pos <= s.len() { out.push(s[pos..s.len()].clone()) }
+            break
+        }
+    }
+    out
+}

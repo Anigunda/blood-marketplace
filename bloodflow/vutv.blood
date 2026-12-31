@@ -1,0 +1,637 @@
+namespace bloodflow
+
+// Native zero-daemon VU / Hisense HiSmart TV node (MQTT 3.1.1 over TLS, port 36669,
+// plus pure-Blood UDP Wake-on-LAN magic packets for deep-standby wake).
+// Connects directly to the TV over LAN TLS via audited system `openssl s_client`,
+// sends pure-Blood MQTT 3.1.1 packets, parses CONNACK & PUBLISH replies, and disconnects
+// cleanly (~150-350 ms for commands) so it never requires a background Python daemon
+// or conflicts with mobile apps sharing clientId "HomeAssistant".
+
+pub fn mqtt_push_str(mut out: Vec<u8>, s: str) {
+    let n = s.len()
+    out.push(((n >> 8) & 255).to_u8())
+    out.push((n & 255).to_u8())
+    for i in 0..n {
+        out.push(s.byte(i))
+    }
+}
+
+pub fn mqtt_wrap(pkt_type: u8, body: Vec<u8>) -> Vec<u8> {
+    let out: Vec<u8> = [pkt_type]
+    let x = body.len()
+    loop {
+        let eb = (x % 128).to_u8()
+        x = x / 128
+        if x > 0 { eb = eb | 128u8 }
+        out.push(eb)
+        if x == 0 { break }
+    }
+    for i in 0..body.len() { out.push(body[i]) }
+    out
+}
+
+pub fn mqtt_connect_packet(client_id: str, username: str, password: str) -> Vec<u8> {
+    let body: Vec<u8> = []
+    mqtt_push_str(mut body, "MQTT")
+    body.push(4u8)    // MQTT 3.1.1
+    body.push(194u8)  // 0xC2: CleanSession + Username + Password
+    body.push(0u8)
+    body.push(60u8)   // KeepAlive 60s
+    mqtt_push_str(mut body, client_id)
+    mqtt_push_str(mut body, username)
+    mqtt_push_str(mut body, password)
+    mqtt_wrap(16u8, body) // 0x10 CONNECT
+}
+
+pub fn mqtt_subscribe_packet(pid: u64, topic_filter: str) -> Vec<u8> {
+    let body: Vec<u8> = [((pid >> 8) & 255).to_u8(), (pid & 255).to_u8()]
+    mqtt_push_str(mut body, topic_filter)
+    body.push(0u8) // QoS 0
+    mqtt_wrap(130u8, body) // 0x82 SUBSCRIBE
+}
+
+pub fn mqtt_publish_packet(topic: str, payload: str) -> Vec<u8> {
+    let body: Vec<u8> = []
+    mqtt_push_str(mut body, topic)
+    for i in 0..payload.len() { body.push(payload.byte(i)) }
+    mqtt_wrap(48u8, body) // 0x30 PUBLISH QoS 0
+}
+
+pub struct MqttMsg {
+    pub topic: str
+    pub payload: str
+}
+
+fn bytes_slice_to_str(buf: std.bytes.Bytes, start: u64, end: u64) -> str {
+    let view = buf.view_of()
+    let out = std.bytes.Bytes.with_capacity(if end > start { end - start } else { 0 })
+    let i = start
+    while i < end && i < view.len() {
+        out.push_byte(view[i])
+        i += 1
+    }
+    out.to_str() ?? ""
+}
+
+// Parse raw binary MQTT 3.1.1 receive buffer -> (got_connack, connack_rc, publish_messages).
+pub fn mqtt_parse_rx(buf: std.bytes.Bytes) -> (bool, i64, Vec<MqttMsg>) {
+    let view = buf.view_of()
+    let n = view.len()
+    let pos: u64 = 0
+    let got_connack = false
+    let connack_rc: i64 = -1
+    let msgs: Vec<MqttMsg> = []
+    while pos + 2 <= n {
+        let hdr = view[pos]
+        let ptype = (hdr >> 4) & 15u8
+        let idx = pos + 1
+        let mult: u64 = 1
+        let rem: u64 = 0
+        let ok_len = false
+        loop {
+            if idx >= n { break }
+            let eb = view[idx]
+            idx += 1
+            rem += (eb & 127u8).to_u64() * mult
+            if (eb & 128u8) == 0u8 {
+                ok_len = true
+                break
+            }
+            mult *= 128
+            if mult > 2097152 { break }
+        }
+        if !ok_len || idx + rem > n { break }
+        let body_end = idx + rem
+        if ptype == 2u8 && rem >= 2 {
+            got_connack = true
+            connack_rc = view[idx + 1].to_i64()
+        } else if ptype == 3u8 && rem >= 2 {
+            let tlen = (view[idx].to_u64() << 8) | view[idx + 1].to_u64()
+            let tstart = idx + 2
+            let tend = tstart + tlen
+            if tend <= body_end {
+                let topic = bytes_slice_to_str(buf, tstart, tend)
+                let qos = (hdr >> 1) & 3u8
+                let pstart = if qos > 0u8 && tend + 2 <= body_end { tend + 2 } else { tend }
+                let payload = bytes_slice_to_str(buf, pstart, body_end)
+                msgs.push(MqttMsg { topic, payload })
+            }
+        }
+        pos = body_end
+    }
+    (got_connack, connack_rc, msgs)
+}
+
+// --- Wake-on-LAN (pure Blood UDP broadcast) --------------------------------
+
+fn hex_nibble(b: u8) -> i64 {
+    if b >= 48u8 && b <= 57u8 { return (b - 48u8).to_i64() }
+    if b >= 65u8 && b <= 70u8 { return (b - 55u8).to_i64() }
+    if b >= 97u8 && b <= 102u8 { return (b - 87u8).to_i64() }
+    -1
+}
+
+pub fn parse_mac_bytes(mac: str) -> Vec<u8> {
+    let hex: Vec<u8> = []
+    for i in 0..mac.len() {
+        let b = mac.byte(i)
+        if b == 58u8 || b == 45u8 || b == 32u8 { continue }
+        let v = hex_nibble(b)
+        if v < 0 { return [] }
+        hex.push(v.to_u8())
+    }
+    if hex.len() != 12 { return [] }
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < 12 {
+        out.push((hex[i] << 4) | hex[i + 1])
+        i += 2
+    }
+    out
+}
+
+pub fn build_wol_packet(mac_bytes: Vec<u8>) -> Vec<u8> {
+    if mac_bytes.len() != 6 { return [] }
+    let pkt: Vec<u8> = []
+    for _ in 0..6 { pkt.push(255u8) }
+    for _ in 0..16 {
+        for j in 0..6 { pkt.push(mac_bytes[j]) }
+    }
+    pkt
+}
+
+fn parse_ipv4_octets(ip: str) -> Vec<u8> {
+    let parts = ip.split(".")
+    if parts.len() != 4 { return [] }
+    let out: Vec<u8> = []
+    for i in 0..4 {
+        let v = std.num.parse_u64(parts[i]) ?? 999
+        if v > 255 { return [] }
+        out.push(v.to_u8())
+    }
+    out
+}
+
+fn udp_send_v4(fd: i32, pkt: Vec<u8>, a: u8, b: u8, c: u8, d: u8, port: u16) -> bool needs { bloodflow.Libc } {
+    let hi = (port / 256).to_u8()
+    let lo = (port % 256).to_u8()
+    let addr_linux: Vec<u8> = [2, 0, hi, lo, a, b, c, d, 0, 0, 0, 0, 0, 0, 0, 0]
+    let addr_darwin: Vec<u8> = [16, 2, hi, lo, a, b, c, d, 0, 0, 0, 0, 0, 0, 0, 0]
+    if Libc.sendto(fd, pkt, pkt.len(), 0, addr_linux, 16) > 0 { return true }
+    Libc.sendto(fd, pkt, pkt.len(), 0, addr_darwin, 16) > 0
+}
+
+pub fn send_wol_udp(mac: str, tv_ip: str) -> bool needs { bloodflow.Libc } {
+    let mb = parse_mac_bytes(mac)
+    if mb.len() != 6 { return false }
+    let pkt = build_wol_packet(mb)
+    if pkt.len() != 102 { return false }
+    // AF_INET=2, SOCK_DGRAM=2, proto=0
+    let fd = Libc.socket(2, 2, 0)
+    if fd < 0 { return false }
+    let one: Vec<u8> = [1, 0, 0, 0]
+    // SO_BROADCAST: Linux (SOL_SOCKET=1, opt=6) and macOS (SOL_SOCKET=65535, opt=32)
+    let _ = Libc.setsockopt(fd, 1, 6, one, 4)
+    let _ = Libc.setsockopt(fd, 65535, 32, one, 4)
+    let sent = false
+    let oct = parse_ipv4_octets(tv_ip)
+    if oct.len() == 4 {
+        if udp_send_v4(fd, pkt, oct[0], oct[1], oct[2], 255u8, 9u16) { sent = true }
+        if udp_send_v4(fd, pkt, oct[0], oct[1], oct[2], 255u8, 7u16) { sent = true }
+        if udp_send_v4(fd, pkt, oct[0], oct[1], oct[2], oct[3], 9u16) { sent = true }
+    }
+    if udp_send_v4(fd, pkt, 255u8, 255u8, 255u8, 255u8, 9u16) { sent = true }
+    if udp_send_v4(fd, pkt, 255u8, 255u8, 255u8, 255u8, 7u16) { sent = true }
+    let _ = Libc.close(fd)
+    sent
+}
+
+pub fn vutv_state_is_standby(state: Json) -> bool {
+    match state {
+        Json.Null => true,
+        Json.Obj { v: _ } => {
+            let st = ascii_lower(json_get_str(state, "statetype", "").trim())
+            if st.len() == 0 { return false }
+            st.contains("sleep") || st == "standby" || st == "off" || st == "poweroff"
+        }
+        _ => false,
+    }
+}
+
+pub fn is_valid_tv_host(host: str) -> bool {
+    if host.len() == 0 || host.len() > 128 { return false }
+    if host.starts_with("-") { return false }
+    for i in 0..host.len() {
+        let c = host.byte(i)
+        let ok = (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 46 || c == 45
+        if !ok { return false }
+    }
+    true
+}
+
+pub fn vutv_app_info(raw: str) -> (str, str) {
+    let k = ascii_lower(raw.trim())
+    if k == "netflix" { return ("Netflix", "com.netflix.ninja") }
+    if k == "youtube" { return ("YouTube", "com.google.android.youtube.tv") }
+    if k == "prime" || k == "amazon" || k == "prime video" { return ("Prime Video", "com.amazon.amazonvideo.livingroom") }
+    if k == "hotstar" || k == "jiohotstar" { return ("JioHotstar", "in.startv.hotstar") }
+    if k == "plex" { return ("Plex", "com.plexapp.android") }
+    if k == "apple tv" || k == "appletv" { return ("Apple TV", "com.apple.atve.androidtv.appletv") }
+    if k == "play store" || k == "playstore" { return ("Play Store", "com.android.vending") }
+    (raw.trim().clone(), raw.trim().clone())
+}
+
+pub fn vutv_normalize_key(raw: str) -> str {
+    let k = ascii_lower(raw.trim())
+    if k.len() == 0 { return "" }
+    if k == "back" || k == "key_back" || k == "return" || k == "returns" {
+        return "KEY_RETURNS"
+    }
+    let up = ""
+    for i in 0..k.len() {
+        let c = k.byte(i)
+        if c >= 97u8 && c <= 122u8 {
+            let b = std.bytes.Bytes.with_capacity(1)
+            b.push_byte(c - 32u8)
+            up.push(b.to_str() ?? "")
+        } else if (c >= 48u8 && c <= 57u8) || c == 95u8 {
+            let b = std.bytes.Bytes.with_capacity(1)
+            b.push_byte(c)
+            up.push(b.to_str() ?? "")
+        }
+    }
+    if up.len() == 0 { return "" }
+    if up.starts_with("KEY_") { up } else { "KEY_$up" }
+}
+
+fn write_bytes_private(path: str, data: Vec<u8>) -> bool needs { std.sys.Fs, std.sys.Process } {
+    let (ok0, _o0, _e0) = run_capture(["sh", "-c", "umask 077 && rm -f \"$$1\" && : > \"$$1\"", "_", path.clone()])
+    if !ok0 { return false }
+    let res = try std.sys.Fs.write(path, data)
+    match res {
+        .Ok(_) => true,
+        .Err(_) => false,
+    }
+}
+
+fn read_bytes_file(path: str) -> std.bytes.Bytes needs { std.sys.Fs } {
+    let out = std.bytes.Bytes.new()
+    let opened = try std.sys.Fs.open(path, std.sys.OpenHow.Read)
+    match opened {
+        .Ok(fd) => {
+            loop {
+                let chunk = std.bytes.Bytes.new()
+                let n = std.sys.Fs.read_some_max(fd, mut chunk, 32768) ?? 0
+                if n <= 0 { break }
+                out.push_bytes(chunk.view_of())
+                if out.len() >= 262144 { break }
+            }
+            let _ = try std.sys.Fs.close(move fd)
+        }
+        .Err(_) => {}
+    }
+    out
+}
+
+fn vutv_mqtt_exchange_once(host: str, port: u64, client_id: str, username: str, password: str, cmd_bytes: Vec<u8>, wait_ms: u64) -> (bool, i64, Vec<MqttMsg>, str) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+    let w_whole = wait_ms / 1000
+    let w_frac = (wait_ms % 1000) / 100
+    let wait_str = "$w_whole.$w_frac"
+
+    let dir = data_dir()
+    std.sys.Fs.make_dir_all(dir) ?? ()
+    let ts = std.sys.Clock.now()
+    let f_conn = "$dir/.vutv_c_$ts.bin"
+    let f_cmd  = "$dir/.vutv_m_$ts.bin"
+    let f_rx   = "$dir/.vutv_rx_$ts.bin"
+    let f_err  = "$dir/.vutv_er_$ts.txt"
+
+    let conn_pkt = mqtt_connect_packet(client_id.clone(), username, password)
+    if !write_bytes_private(f_conn, conn_pkt) || !write_bytes_private(f_cmd, cmd_bytes) {
+        let _ = run_capture(["rm", "-f", f_conn, f_cmd, f_rx, f_err])
+        return (false, -1, [], "failed to stage MQTT packets")
+    }
+
+    let target = "$host:$port"
+    let script = "umask 077; (cat \"$$1\"; sleep 0.12; cat \"$$2\"; sleep \"$$4\"; printf '\\340\\000'; sleep 0.08) | openssl s_client -connect \"$$3\" -quiet >\"$$5\" 2>\"$$6\" & p=$$!; t=0; while kill -0 \"$$p\" 2>/dev/null; do t=$$((t + 1)); [ \"$$t\" -ge 70 ] && { kill \"$$p\" 2>/dev/null || true; break; }; sleep 0.1; done; wait \"$$p\" 2>/dev/null || true"
+    let _ = run_capture(["sh", "-c", script, "bloodflow-vutv", f_conn.clone(), f_cmd.clone(), target.clone(), wait_str, f_rx.clone(), f_err.clone()])
+
+    let rx = read_bytes_file(f_rx)
+    let err_txt = std.sys.Fs.read_text(f_err) ?? ""
+    let _ = run_capture(["rm", "-f", f_conn, f_cmd, f_rx, f_err])
+
+    let (got_ack, ack_rc, msgs) = mqtt_parse_rx(rx)
+    (got_ack, ack_rc, msgs, err_txt.trim().clone())
+}
+
+// Auto-recovers from transient router/Wi-Fi ARP drops (e.g. macOS/Linux errno=64 Host is down)
+// by sending a single 1s ICMP ping to refresh ARP and retrying the MQTT-TLS handshake once.
+fn vutv_mqtt_exchange(host: str, port: u64, client_id: str, username: str, password: str, cmd_bytes: Vec<u8>, wait_ms: u64) -> (bool, i64, Vec<MqttMsg>, str) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+    let (ack, rc, msgs, err) = vutv_mqtt_exchange_once(host.clone(), port, client_id.clone(), username.clone(), password.clone(), cmd_bytes, wait_ms)
+    if ack { return (ack, rc, msgs, err) }
+    // Refresh kernel ARP entry and retry once if this looks like a transient LAN/ARP miss.
+    if host != "127.0.0.1" && host != "localhost" {
+        let _ = run_capture(["sh", "-c", "if [ \"$$(uname)\" = \"Darwin\" ]; then ping -c 1 -W 1000 \"$$1\"; else ping -c 1 -W 1 \"$$1\"; fi >/dev/null 2>&1 || true", "bloodflow-arp", host.clone()])
+        std.time.sleep(std.time.millis(150))
+        return vutv_mqtt_exchange_once(host, port, client_id, username, password, cmd_bytes, wait_ms)
+    }
+    (ack, rc, msgs, err)
+}
+
+fn extract_tv_state(msgs: Vec<MqttMsg>) -> (Json, Json, Json, Vec<Json>) {
+    let tv_state = Json.Null
+    let tv_sources = Json.Null
+    let tv_volume = Json.Null
+    let msg_json: Vec<Json> = []
+    for i in 0..msgs.len() {
+        let t = msgs[i].topic
+        let pl = msgs[i].payload
+        let (parsed, perr) = parse_json_checked(pl)
+        let pl_val = if perr.len() == 0 { move parsed } else { Json.Str { v: pl.clone() } }
+        if t == "/remoteapp/mobile/broadcast/ui_service/state" {
+            tv_state = json_clone(pl_val)
+        } else if t.ends_with("/ui_service/data/sourcelist") {
+            tv_sources = json_clone(pl_val)
+        } else if t.ends_with("/volumechange") {
+            tv_volume = json_clone(pl_val)
+        }
+        msg_json.push(Json.Obj { v: [
+            Pair { k: "topic", v: Json.Str { v: t.clone() } },
+            Pair { k: "payload", v: move pl_val },
+        ] })
+    }
+    (tv_state, tv_sources, tv_volume, msg_json)
+}
+
+fn build_getstate_bytes(client_id: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let sub = mqtt_subscribe_packet(1, "/remoteapp/#")
+    for i in 0..sub.len() { out.push(sub[i]) }
+    let pubp = mqtt_publish_packet("/remoteapp/tv/ui_service/$client_id/actions/gettvstate", "")
+    for i in 0..pubp.len() { out.push(pubp[i]) }
+    out
+}
+
+pub fn vutv_node(node: Node, input: Json, vars: Json) -> NodeOutcome needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, bloodflow.Libc } {
+    let p = node.params
+    let raw_host = substitute(json_get_str(p, "host", ""), input, vars).trim().clone()
+    let host = if raw_host.len() == 0 || raw_host == "env.TV_IP" || raw_host == "$${env.TV_IP}" {
+        settings_env_value("TV_IP").trim().clone()
+    } else { raw_host }
+    if host.len() == 0 {
+        return outcome_err("vutv requires host (set host param or TV_IP in Settings -> Env)")
+    }
+    if !is_valid_tv_host(host) {
+        return outcome_err("vutv invalid host \"$host\" (use LAN IP or hostname)")
+    }
+    let allow_priv = env_flag("BLOODFLOW_ALLOW_PRIVATE_NET") || setting_bool("allowPrivateNet", false)
+    if !allow_priv && is_private_host(host) {
+        return outcome_err("vutv blocked private/LAN host \"$host\" — enable Settings -> Runtime & Edge -> Allow Private / LAN Network (or set BLOODFLOW_ALLOW_PRIVATE_NET=1)")
+    }
+
+    let raw_port = json_get_num(p, "port", 36669.0)
+    let port: u64 = if raw_port < 1.0 || raw_port > 65535.0 { 36669 } else { raw_port.to_u64() }
+    let raw_mac = substitute(json_get_str(p, "mac", ""), input, vars).trim().clone()
+    let mac = if raw_mac.len() == 0 || raw_mac == "env.TV_MAC" || raw_mac == "$${env.TV_MAC}" {
+        settings_env_value("TV_MAC").trim().clone()
+    } else { raw_mac }
+
+    let client_id = substitute(json_get_str(p, "clientId", "HomeAssistant"), input, vars).trim().clone()
+    if client_id.len() == 0 { client_id = "HomeAssistant" }
+    let username = substitute(json_get_str(p, "username", "hisenseservice"), input, vars).trim().clone()
+    let password = substitute(json_get_str(p, "password", "multimqttservice"), input, vars).trim().clone()
+
+    let action = ascii_lower(substitute(json_get_str(p, "action", "status"), input, vars).trim())
+    let raw_val = substitute(json_get_str(p, "value", ""), input, vars).trim().clone()
+    if raw_val.len() == 0 {
+        let num_val = json_get(p, "value")
+        match num_val {
+            Json.Num { v } => { raw_val = "${v.to_i64()}" }
+            _ => {}
+        }
+    }
+
+    let raw_wait = json_get_num(p, "waitMs", 0.0)
+    let probe_wait: u64 = if raw_wait >= 100.0 && raw_wait <= 5000.0 { raw_wait.to_u64() } else { 700 }
+    let send_wait: u64 = if raw_wait >= 100.0 && raw_wait <= 5000.0 { raw_wait.to_u64() } else { 250 }
+
+    // --- Smart idempotent power actions: turn_on / turn_off / power_toggle ---
+    if action == "turn_on" {
+        let (ack, rc, msgs, _err) = vutv_mqtt_exchange(host.clone(), port, client_id.clone(), username.clone(), password.clone(), build_getstate_bytes(client_id.clone()), probe_wait)
+        if ack && rc == 0 {
+            let (st, _srcs, _vol, _mj) = extract_tv_state(msgs)
+            if !vutv_state_is_standby(st) {
+                return outcome_ok_owned(Json.Obj { v: [
+                    Pair { k: "ok", v: Json.Bool { v: true } },
+                    Pair { k: "connected", v: Json.Bool { v: true } },
+                    Pair { k: "tvIp", v: Json.Str { v: host } },
+                    Pair { k: "action", v: Json.Str { v: "turn_on" } },
+                    Pair { k: "power", v: Json.Str { v: "on" } },
+                    Pair { k: "detail", v: Json.Str { v: "already on (no toggle sent)" } },
+                    Pair { k: "state", v: move st },
+                ] })
+            }
+            let kp = mqtt_publish_packet("/remoteapp/tv/remote_service/$client_id/actions/sendkey", "KEY_POWER")
+            let (ack2, rc2, _m2, err2) = vutv_mqtt_exchange(host.clone(), port, client_id.clone(), username, password, kp, send_wait)
+            if !ack2 || rc2 != 0 { return outcome_err("vutv turn_on failed to send KEY_POWER: $err2") }
+            return outcome_ok_owned(Json.Obj { v: [
+                Pair { k: "ok", v: Json.Bool { v: true } },
+                Pair { k: "connected", v: Json.Bool { v: true } },
+                Pair { k: "tvIp", v: Json.Str { v: host } },
+                Pair { k: "action", v: Json.Str { v: "turn_on" } },
+                Pair { k: "power", v: Json.Str { v: "waking" } },
+                Pair { k: "detail", v: Json.Str { v: "sent KEY_POWER to wake standby TV" } },
+                Pair { k: "state", v: move st },
+            ] })
+        }
+        // TV is in deep standby (MQTT unreachable): send Wake-on-LAN magic packet, wait briefly, retry KEY_POWER.
+        let wol_ok = send_wol_udp(mac.clone(), host.clone())
+        std.time.sleep(std.time.millis(1200))
+        let kp = mqtt_publish_packet("/remoteapp/tv/remote_service/$client_id/actions/sendkey", "KEY_POWER")
+        let (ack3, rc3, _m3, _e3) = vutv_mqtt_exchange(host.clone(), port, client_id.clone(), username, password, kp, send_wait)
+        if !wol_ok && !(ack3 && rc3 == 0) {
+            return outcome_err("vutv turn_on failed: TV unreachable and Wake-on-LAN could not be sent (check mac \"$mac\")")
+        }
+        return outcome_ok_owned(Json.Obj { v: [
+            Pair { k: "ok", v: Json.Bool { v: true } },
+            Pair { k: "connected", v: Json.Bool { v: ack3 && rc3 == 0 } },
+            Pair { k: "tvIp", v: Json.Str { v: host } },
+            Pair { k: "mac", v: Json.Str { v: mac } },
+            Pair { k: "action", v: Json.Str { v: "turn_on" } },
+            Pair { k: "power", v: Json.Str { v: "waking" } },
+            Pair { k: "wolSent", v: Json.Bool { v: wol_ok } },
+            Pair { k: "detail", v: Json.Str { v: if ack3 && rc3 == 0 { "sent Wake-on-LAN + KEY_POWER" } else { "sent Wake-on-LAN magic packet" } } },
+        ] })
+    }
+
+    if action == "turn_off" {
+        let (ack, rc, msgs, _err) = vutv_mqtt_exchange(host.clone(), port, client_id.clone(), username.clone(), password.clone(), build_getstate_bytes(client_id.clone()), probe_wait)
+        if !ack || rc != 0 {
+            return outcome_ok_owned(Json.Obj { v: [
+                Pair { k: "ok", v: Json.Bool { v: true } },
+                Pair { k: "connected", v: Json.Bool { v: false } },
+                Pair { k: "tvIp", v: Json.Str { v: host } },
+                Pair { k: "action", v: Json.Str { v: "turn_off" } },
+                Pair { k: "power", v: Json.Str { v: "off" } },
+                Pair { k: "detail", v: Json.Str { v: "already off (deep standby / unreachable)" } },
+            ] })
+        }
+        let (st, _srcs, _vol, _mj) = extract_tv_state(msgs)
+        if vutv_state_is_standby(st) {
+            return outcome_ok_owned(Json.Obj { v: [
+                Pair { k: "ok", v: Json.Bool { v: true } },
+                Pair { k: "connected", v: Json.Bool { v: true } },
+                Pair { k: "tvIp", v: Json.Str { v: host } },
+                Pair { k: "action", v: Json.Str { v: "turn_off" } },
+                Pair { k: "power", v: Json.Str { v: "off" } },
+                Pair { k: "detail", v: Json.Str { v: "already in standby (no toggle sent)" } },
+                Pair { k: "state", v: move st },
+            ] })
+        }
+        let kp = mqtt_publish_packet("/remoteapp/tv/remote_service/$client_id/actions/sendkey", "KEY_POWER")
+        let (ack2, rc2, _m2, err2) = vutv_mqtt_exchange(host.clone(), port, client_id.clone(), username, password, kp, send_wait)
+        if !ack2 || rc2 != 0 { return outcome_err("vutv turn_off failed to send KEY_POWER: $err2") }
+        return outcome_ok_owned(Json.Obj { v: [
+            Pair { k: "ok", v: Json.Bool { v: true } },
+            Pair { k: "connected", v: Json.Bool { v: true } },
+            Pair { k: "tvIp", v: Json.Str { v: host } },
+            Pair { k: "action", v: Json.Str { v: "turn_off" } },
+            Pair { k: "power", v: Json.Str { v: "turning_off" } },
+            Pair { k: "detail", v: Json.Str { v: "sent KEY_POWER to turn off TV" } },
+            Pair { k: "state", v: move st },
+        ] })
+    }
+
+    if action == "power_toggle" {
+        let kp = mqtt_publish_packet("/remoteapp/tv/remote_service/$client_id/actions/sendkey", "KEY_POWER")
+        let (ack, rc, _m, err) = vutv_mqtt_exchange(host.clone(), port, client_id.clone(), username.clone(), password.clone(), kp, send_wait)
+        if ack && rc == 0 {
+            return outcome_ok_owned(Json.Obj { v: [
+                Pair { k: "ok", v: Json.Bool { v: true } },
+                Pair { k: "connected", v: Json.Bool { v: true } },
+                Pair { k: "tvIp", v: Json.Str { v: host } },
+                Pair { k: "action", v: Json.Str { v: "power_toggle" } },
+                Pair { k: "detail", v: Json.Str { v: "KEY_POWER" } },
+            ] })
+        }
+        let wol_ok = send_wol_udp(mac.clone(), host.clone())
+        if wol_ok {
+            return outcome_ok_owned(Json.Obj { v: [
+                Pair { k: "ok", v: Json.Bool { v: true } },
+                Pair { k: "connected", v: Json.Bool { v: false } },
+                Pair { k: "tvIp", v: Json.Str { v: host } },
+                Pair { k: "action", v: Json.Str { v: "power_toggle" } },
+                Pair { k: "wolSent", v: Json.Bool { v: true } },
+                Pair { k: "detail", v: Json.Str { v: "TV asleep — sent Wake-on-LAN magic packet" } },
+            ] })
+        }
+        return outcome_err("vutv power_toggle failed: $err")
+    }
+
+    // --- Standard single-shot MQTT actions: status / sources / launch / volume / key ---
+    let cmd_bytes: Vec<u8> = []
+    let detail = ""
+    let default_wait: u64 = 250
+    if action == "status" {
+        default_wait = 900
+        cmd_bytes = build_getstate_bytes(client_id.clone())
+        detail = "gettvstate"
+    } else if action == "sources" {
+        default_wait = 1000
+        let sub = mqtt_subscribe_packet(1, "/remoteapp/#")
+        for i in 0..sub.len() { cmd_bytes.push(sub[i]) }
+        let pubp = mqtt_publish_packet("/remoteapp/tv/ui_service/$client_id/actions/sourcelist", "")
+        for i in 0..pubp.len() { cmd_bytes.push(pubp[i]) }
+        detail = "sourcelist"
+    } else if action == "launch" {
+        if raw_val.len() == 0 { return outcome_err("vutv launch requires value (e.g. youtube, netflix, prime, hotstar, plex)") }
+        let (app_name, app_url) = vutv_app_info(raw_val)
+        let payload = json_encode(Json.Obj { v: [
+            Pair { k: "name", v: Json.Str { v: app_name.clone() } },
+            Pair { k: "urlType", v: Json.Num { v: 37.0 } },
+            Pair { k: "storeType", v: Json.Num { v: 0.0 } },
+            Pair { k: "url", v: Json.Str { v: app_url.clone() } },
+        ] })
+        cmd_bytes = mqtt_publish_packet("/remoteapp/tv/ui_service/$client_id/actions/launchapp", payload)
+        detail = "$app_name ($app_url)"
+    } else if action == "volume" {
+        if raw_val.len() == 0 { return outcome_err("vutv volume requires numeric value 0..100") }
+        let parsed = std.num.parse_i64(raw_val) ?? -1
+        if parsed < 0 || parsed > 100 { return outcome_err("vutv volume must be an integer 0..100 (got \"$raw_val\")") }
+        cmd_bytes = mqtt_publish_packet("/remoteapp/tv/platform_service/$client_id/actions/changevolume", "$parsed")
+        detail = "volume=$parsed"
+    } else if action == "key" {
+        let key = vutv_normalize_key(raw_val)
+        if key.len() == 0 { return outcome_err("vutv key requires a remote key (e.g. KEY_MUTE, KEY_HOME, KEY_RETURNS, KEY_OK)") }
+        cmd_bytes = mqtt_publish_packet("/remoteapp/tv/remote_service/$client_id/actions/sendkey", key.clone())
+        detail = key
+    } else {
+        return outcome_err("vutv unsupported action \"$action\" (use status, turn_on, turn_off, power_toggle, sources, launch, volume, or key)")
+    }
+
+    let eff_wait: u64 = if raw_wait >= 100.0 && raw_wait <= 5000.0 { raw_wait.to_u64() } else { default_wait }
+    let (got_ack, ack_rc, msgs, err_txt) = vutv_mqtt_exchange(host.clone(), port, client_id, username, password, cmd_bytes, eff_wait)
+    if !got_ack {
+        let extra = if err_txt.len() > 140 { err_txt[0..140].clone() } else { err_txt }
+        return outcome_err("vutv did not receive MQTT CONNACK from $host:$port (TV unreachable or in deep standby). $extra")
+    }
+    if ack_rc != 0 {
+        return outcome_err("vutv MQTT broker rejected CONNECT with code $ack_rc")
+    }
+
+    let (tv_state, tv_sources, tv_volume, msg_json) = extract_tv_state(msgs)
+    outcome_ok_owned(Json.Obj { v: [
+        Pair { k: "ok", v: Json.Bool { v: true } },
+        Pair { k: "connected", v: Json.Bool { v: true } },
+        Pair { k: "tvIp", v: Json.Str { v: host } },
+        Pair { k: "port", v: Json.Num { v: port.to_f64() } },
+        Pair { k: "action", v: Json.Str { v: action } },
+        Pair { k: "detail", v: Json.Str { v: detail } },
+        Pair { k: "state", v: move tv_state },
+        Pair { k: "sources", v: move tv_sources },
+        Pair { k: "volume", v: move tv_volume },
+        Pair { k: "messages", v: Json.Arr { v: msg_json } },
+    ] })
+}
+
+test "vutv mqtt packets, wol magic packet, and power standby detection" {
+    let conn = mqtt_connect_packet("HomeAssistant", "hisenseservice", "multimqttservice")
+    assert(conn[0] == 16u8)
+    let sub = mqtt_subscribe_packet(1, "/remoteapp/#")
+    assert(sub[0] == 130u8)
+    let pubp = mqtt_publish_packet("/remoteapp/mobile/broadcast/ui_service/state", "{\"name\":\"Netflix\",\"statetype\":\"app\"}")
+    assert(pubp[0] == 48u8)
+
+    // Build synthetic RX stream: CONNACK(rc=0) + PUBLISH(state)
+    let rx: Vec<u8> = [32u8, 2u8, 0u8, 0u8]
+    for i in 0..pubp.len() { rx.push(pubp[i]) }
+    let (ack, rc, msgs) = mqtt_parse_rx(std.bytes.Bytes.from_vec(move rx))
+    assert(ack)
+    assert(rc == 0)
+    assert(msgs.len() == 1)
+    assert(msgs[0].topic == "/remoteapp/mobile/broadcast/ui_service/state")
+
+    // Wake-on-LAN packet format: 6 x 0xFF + 16 x 6 MAC bytes = 102 bytes
+    let mb = parse_mac_bytes("00:11:22:33:44:55")
+    assert(mb.len() == 6)
+    assert(mb[0] == 0u8)
+    assert(mb[5] == 85u8)
+    let wol = build_wol_packet(mb)
+    assert(wol.len() == 102)
+    assert(wol[0] == 255u8)
+    assert(wol[5] == 255u8)
+    assert(wol[6] == 0u8)
+    assert(wol[101] == 85u8)
+
+    // Standby vs Awake state detection
+    assert(vutv_state_is_standby(Json.Null))
+    assert(vutv_state_is_standby(parse_json("{\"statetype\":\"fake_sleep_0\"}")))
+    assert(!vutv_state_is_standby(parse_json("{\"name\":\"Netflix\",\"statetype\":\"app\"}")))
+
+    // Verified key & app helpers
+    assert(vutv_normalize_key("back") == "KEY_RETURNS")
+    assert(vutv_normalize_key("mute") == "KEY_MUTE")
+    let (nm, pkg) = vutv_app_info("youtube")
+    assert(nm == "YouTube")
+    assert(pkg == "com.google.android.youtube.tv")
+}

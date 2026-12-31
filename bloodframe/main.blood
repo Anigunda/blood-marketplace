@@ -1,0 +1,1670 @@
+namespace bloodframe
+
+// BloodFrame CLI: pandas/Polars-style DataFrame ops over CSV/JSON.
+//   bloodframe head|tail|schema|describe <file> [n]
+//   bloodframe select <file> col1,col2
+//   bloodframe filter <file> "amount>100"
+//   bloodframe sort <file> <col> [desc]
+//   bloodframe groupby <file> <key> <sum|count|mean|min|max> [value-col]
+//   bloodframe join <left> <right> <key> [left|inner]
+//   bloodframe pivot <file> <key> <pivot-col> <agg> [value-col]
+//   bloodframe dedupe|dropna <file> [col1,col2]
+//   bloodframe fillna <file> <col> <value|mean|ffill|zero>
+//   bloodframe clean <file> [col]
+//   bloodframe convert <in> <out.csv|out.json>
+//   bloodframe run <file> "clean | filter amount>100 | groupby city sum amount | sort amount_sum desc | head 5"
+//   bloodframe to-sheet <in> <out.csv> [workbook.json]   (BloodSheet)
+//   bloodframe from-sheet <in.csv|workbook.json> [sheet]
+//   bloodframe demo
+// Output is CSV on stdout unless --json / --table flag present anywhere.
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if args.len() == 0 {
+            std.sys.Stdio.write_out(usage())?
+            return 0
+        }
+        let cmd = args[0].clone()
+        let rest: Vec<str> = []
+        let out_file: str = ""
+        let i: u64 = 1
+        while i < args.len() {
+            if args[i] == "--json" || args[i] == "--table" || args[i] == "--csv" {
+                i = i + 1
+                continue
+            }
+            if (args[i] == "-o" || args[i] == "--output") && i + 1 < args.len() {
+                out_file = args[i + 1].clone()
+                i = i + 2
+                continue
+            }
+            if (args[i] == "-d" || args[i] == "--delimiter") && i + 1 < args.len() {
+                i = i + 2
+                continue
+            }
+            rest.push(args[i].clone())
+            i = i + 1
+        }
+        // Direct constant-memory streaming emit for row-local CSV commands/pipelines (stdout or -o file).
+        if !want_json() && !want_table() {
+            let streamed = try_stream_direct_emit(cmd, rest, out_file)
+            match streamed {
+                Option.Some(Result.Ok(_)) => return 0,
+                Option.Some(Result.Err(msg)) => {
+                    std.sys.Stdio.eprintln("bloodframe: ${msg}")
+                    return 1
+                }
+                Option.None => {}
+            }
+        }
+        let result = dispatch(cmd, rest)
+        match result {
+            Result.Ok(text) => {
+                if !out_file.is_empty() {
+                    std.sys.write_text(out_file, text) ?? {
+                        std.sys.Stdio.eprintln("bloodframe: cannot write ${out_file}")
+                        return 1
+                    }
+                    return 0
+                }
+                std.sys.Stdio.write_out(text)?
+                return 0
+            }
+            Result.Err(msg) => {
+                std.sys.Stdio.eprintln("bloodframe: ${msg}")
+                return 1
+            }
+        }
+    }
+}
+
+fn usage() -> str {
+    "BloodFrame 0.4.0 - pandas/Polars-style DataFrames in Blood\nUsage:\n  bloodframe head|tail|count|schema|describe <file.csv|file.json|-> [n]\n  bloodframe select <file|-> col1,col2\n  bloodframe filter <file|-> \"amount>100\"\n  bloodframe sort <file|-> <col> [asc|desc]\n  bloodframe groupby <file|-> <key> <sum|count|mean|min|max> [value-col]\n  bloodframe join <left> <right> <key> [left|inner]\n  bloodframe pivot <file|-> <key> <pivot-col> <agg> [value-col]\n  bloodframe dedupe|dropna <file|-> [col1,col2]\n  bloodframe fillna <file|-> <col> <value|mean|ffill|zero>\n  bloodframe clean <file|-> [col]\n  bloodframe convert <in> <out.csv|out.json>\n  bloodframe run <file|-> \"clean | filter amount>100 | groupby city sum amount | sort amount_sum desc\"\n  bloodframe to-sheet <in> <out.csv> [workbook.json]\n  bloodframe from-sheet <in.csv|workbook.json> [sheet]\n  bloodframe demo\nFlags: --json  --table  --csv  -d/--delimiter <char|tab>  -o/--output <file>  --version\n"
+}
+
+fn want_delim() -> u8 needs { std.sys.Env } {
+    let args = std.os.args()
+    for i in 0..args.len() {
+        if (args[i] == "-d" || args[i] == "--delimiter") && i + 1 < args.len() {
+            let v = args[i + 1]
+            if v == "tab" || v == "\\t" || v == "\t" { return 9u8 }
+            if v.len() > 0 { return v.byte(0) }
+        }
+    }
+    44u8
+}
+
+fn resolve_path(p: str) -> str {
+    if p == "-" { "/dev/stdin" } else { p.clone() }
+}
+
+// Format flags are re-scanned from raw args inside dispatch helpers.
+fn want_json() -> bool needs { std.sys.Env } {
+    let args = std.os.args()
+    for i in 0..args.len() { if args[i] == "--json" { return true } }
+    false
+}
+
+fn want_table() -> bool needs { std.sys.Env } {
+    let args = std.os.args()
+    for i in 0..args.len() { if args[i] == "--table" { return true } }
+    false
+}
+
+fn want_csv() -> bool needs { std.sys.Env } {
+    let args = std.os.args()
+    for i in 0..args.len() { if args[i] == "--csv" { return true } }
+    false
+}
+
+fn render(df: DataFrame) -> str needs { std.sys.Env } {
+    if want_json() { return df.to_json() }
+    if want_table() { return table_text(df, 50) }
+    df.to_csv_delim(want_delim())
+}
+
+fn dispatch(cmd: str, a: Vec<str>) -> Result<str, str> needs { std.sys.Fs, std.sys.Env } {
+    if cmd == "demo" { return Result.Ok(demo_text()) }
+    if cmd == "help" || cmd == "--help" || cmd == "-h" { return Result.Ok(usage()) }
+    if cmd == "--version" || cmd == "-V" || cmd == "version" { return Result.Ok("BloodFrame 0.4.0\n") }
+    if a.len() == 0 { return Result.Err("missing file argument\n${usage()}") }
+
+    if cmd == "convert" {
+        if a.len() < 2 { return Result.Err("convert needs <in> <out>") }
+        let df = load(a[0])?
+        let out = if lower(a[1]).ends_with(".json") { df.to_json() } else { df.to_csv() }
+        std.sys.write_text(a[1], out) ?? return Result.Err("cannot write ${a[1]}")
+        return Result.Ok("wrote ${a[1]} rows=${df.nrows()} cols=${df.ncols()}\n")
+    }
+    if cmd == "to-sheet" {
+        if a.len() < 2 { return Result.Err("to-sheet needs <in> <out.csv> [workbook.json]") }
+        let df = load(a[0])?
+        std.sys.write_text(a[1], df.to_csv()) ?? return Result.Err("cannot write ${a[1]}")
+        let msg: str = "wrote ${a[1]} (BloodSheet: ./bloodsheet eval ${a[1]})"
+        if a.len() > 2 {
+            std.sys.write_text(a[2], workbook_json(df, "Data")) ?? return Result.Err("cannot write ${a[2]}")
+            msg.push("\nwrote ${a[2]} (BloodSheet workbook JSON, sheet=Data)")
+        }
+        msg.push("\n")
+        return Result.Ok(msg)
+    }
+    if cmd == "from-sheet" {
+        let sheet = if a.len() > 1 { a[1].clone() } else { "Data" }
+        let df = load_sheet(a[0], sheet)?
+        return Result.Ok(render(df))
+    }
+    if cmd == "join" {
+        if a.len() < 3 { return Result.Err("join needs <left> <right> <key> [left|inner]") }
+        let how = if a.len() > 3 { lower(a[3]) } else { "inner" }
+        if how != "inner" && how != "left" {
+            return Result.Err("unknown join mode: ${how} (use inner|left)")
+        }
+        let left = load(a[0])?
+        let right = load(a[1])?
+        let df = op_join(left, right, a[2], how) ?? return Result.Err("join failed: key column ${a[2]} not found")
+        return Result.Ok(render(df))
+    }
+    if cmd == "head" {
+        let n = parse_arg_n(a, 1, 10)?
+        if !lower(a[0]).ends_with(".json") {
+            match stream_head_csv(a[0], n) {
+                Option.Some(res) => {
+                    let out = res?
+                    if want_json() { return Result.Ok(out.to_json()) }
+                    if want_csv() { return Result.Ok(out.to_csv_delim(want_delim())) }
+                    return Result.Ok(table_text(out, out.nrows()))
+                }
+                Option.None => {}
+            }
+        }
+    }
+    if cmd == "tail" {
+        let n = parse_arg_n(a, 1, 10)?
+        if !lower(a[0]).ends_with(".json") {
+            match stream_tail_csv(a[0], n) {
+                Option.Some(res) => {
+                    let out = res?
+                    if want_json() { return Result.Ok(out.to_json()) }
+                    if want_csv() { return Result.Ok(out.to_csv_delim(want_delim())) }
+                    return Result.Ok(table_text(out, out.nrows()))
+                }
+                Option.None => {}
+            }
+        }
+    }
+    if cmd == "count" {
+        if !lower(a[0]).ends_with(".json") {
+            match stream_count_csv(a[0]) {
+                Option.Some(res) => return res,
+                Option.None => {}
+            }
+        }
+    }
+    if cmd == "schema" {
+        if !lower(a[0]).ends_with(".json") {
+            match stream_schema_csv(a[0]) {
+                Option.Some(res) => return res,
+                Option.None => {}
+            }
+        }
+    }
+    if cmd == "run" {
+        if a.len() < 2 { return Result.Err("run needs <file> \"pipeline\"") }
+        // Chunked streaming execution when the pipeline shape allows
+        // it (row-local stages + optional head, or row-local stages + groupby).
+        match try_stream_pipeline(a[0], a[1]) {
+            Option.Some(res) => return Result.Ok(render(res?)),
+            Option.None => {}
+        }
+        let df = load_projected(a[0], pipeline_needed_cols(a[1]))?
+        let out = run_pipeline(df, a[1])?
+        return Result.Ok(render(out))
+    }
+    if cmd == "groupby" && a.len() >= 3 {
+        let agg = lower(a[2])
+        if !is_valid_agg(agg) {
+            return Result.Err("unknown aggregation: ${agg} (use sum|count|mean|min|max)")
+        }
+        let val = if a.len() > 3 { a[3].clone() } else { "" }
+        let keep: Vec<str> = [a[1].clone()]
+        if a.len() > 3 { keep.push(a[3].clone()) }
+        match stream_groupby(a[0], keep, empty_stages(), a[1], agg, val, "groupby failed") {
+            Option.Some(res) => return Result.Ok(render(res?)),
+            Option.None => {}
+        }
+    }
+
+    let keep: Vec<str> = []
+    if cmd == "select" && a.len() >= 2 {
+        let cols = split_cols(a[1])
+        for k in 0..cols.len() { keep.push(cols[k].clone()) }
+    }
+    if cmd == "groupby" && a.len() >= 3 {
+        keep.push(a[1].clone())
+        if a.len() > 3 { keep.push(a[3].clone()) }
+    }
+    if cmd == "pivot" && a.len() >= 4 {
+        keep.push(a[1].clone()); keep.push(a[2].clone())
+        if a.len() > 4 { keep.push(a[4].clone()) }
+    }
+    let df = load_projected(a[0], keep)?
+    if cmd == "head" {
+        let n = parse_arg_n(a, 1, 10)?
+        let out = op_head(move df, n)
+        if want_json() { return Result.Ok(out.to_json()) }
+        if want_csv() { return Result.Ok(out.to_csv()) }
+        return Result.Ok(table_text(out, out.nrows()))
+    }
+    if cmd == "tail" {
+        let n = parse_arg_n(a, 1, 10)?
+        let out = op_tail(move df, n)
+        if want_json() { return Result.Ok(out.to_json()) }
+        if want_csv() { return Result.Ok(out.to_csv()) }
+        return Result.Ok(table_text(out, out.nrows()))
+    }
+    if cmd == "count" { return Result.Ok("${df.nrows()}\n") }
+    if cmd == "schema" { return Result.Ok(df.schema_text()) }
+    if cmd == "describe" { return Result.Ok(describe_text(mut df)) }
+    if cmd == "select" {
+        if a.len() < 2 { return Result.Err("select needs col1,col2") }
+        let out = op_select(df, split_cols(a[1])) ?? return Result.Err("select: unknown column in ${a[1]}")
+        return Result.Ok(render(out))
+    }
+    if cmd == "filter" {
+        if a.len() < 2 { return Result.Err("filter needs \"col>value\" (e.g. \"amount>100\" or \"city==Mumbai\")") }
+        let out = op_filter(move df, a[1]) ?? return Result.Err("invalid filter expression \"${a[1]}\" (expected e.g. \"amount>100\" or \"city==Mumbai\")")
+        return Result.Ok(render(out))
+    }
+    if cmd == "sort" {
+        if a.len() < 2 { return Result.Err("sort needs <col> [asc|desc]") }
+        let dir = if a.len() > 2 { lower(a[2]) } else { "asc" }
+        if dir != "asc" && dir != "desc" {
+            return Result.Err("sort: unknown direction '${a[2]}' (use asc|desc)")
+        }
+        let desc = dir == "desc"
+        let out = op_sort(move df, a[1], desc) ?? return Result.Err("sort: unknown column ${a[1]}")
+        return Result.Ok(render(out))
+    }
+    if cmd == "groupby" {
+        if a.len() < 3 { return Result.Err("groupby needs <key> <agg> [value-col]") }
+        let agg = lower(a[2])
+        if !is_valid_agg(agg) {
+            return Result.Err("unknown aggregation: ${agg} (use sum|count|mean|min|max)")
+        }
+        let val = if a.len() > 3 { a[3].clone() } else { "" }
+        let out = op_groupby(mut df, a[1], agg, val) ?? return Result.Err("groupby failed")
+        return Result.Ok(render(out))
+    }
+    if cmd == "pivot" {
+        if a.len() < 4 { return Result.Err("pivot needs <key> <pivot-col> <agg> [value-col]") }
+        let agg = lower(a[3])
+        if !is_valid_agg(agg) {
+            return Result.Err("unknown aggregation: ${agg} (use sum|count|mean|min|max)")
+        }
+        let val = if a.len() > 4 { a[4].clone() } else { "" }
+        let out = op_pivot(mut df, a[1], a[2], agg, val) ?? return Result.Err("pivot failed")
+        return Result.Ok(render(out))
+    }
+    if cmd == "dedupe" {
+        let subset = if a.len() > 1 { split_cols(a[1]) } else { empty_cols() }
+        let out = op_dedupe(move df, subset) ?? return Result.Err("dedupe: unknown column")
+        return Result.Ok(render(out))
+    }
+    if cmd == "dropna" {
+        let subset = if a.len() > 1 { split_cols(a[1]) } else { empty_cols() }
+        let out = op_dropna(move df, subset) ?? return Result.Err("dropna: unknown column")
+        return Result.Ok(render(out))
+    }
+    if cmd == "fillna" {
+        if a.len() < 3 { return Result.Err("fillna needs <col> <value|mean|ffill|zero>") }
+        let out = op_fillna(move df, a[1], a[2]) ?? return Result.Err("fillna: unknown column ${a[1]}")
+        return Result.Ok(render(out))
+    }
+    if cmd == "clean" {
+        let only = if a.len() > 1 { a[1].clone() } else { "" }
+        let out = op_clean(move df, only) ?? return Result.Err("clean: unknown column ${only}")
+        return Result.Ok(render(out))
+    }
+    Result.Err("unknown command: ${cmd}\n${usage()}")
+}
+
+fn empty_cols() -> Vec<str> { let v: Vec<str> = []; v }
+fn empty_stages() -> Vec<str> { let v: Vec<str> = []; v }
+
+fn parse_arg_n(a: Vec<str>, i: u64, fallback: u64) -> Result<u64, str> {
+    if i >= a.len() { return Result.Ok(fallback) }
+    let parsed = std.num.parse_u64(a[i]) ?? return Result.Err("invalid row count '${a[i]}' (expected non-negative integer)")
+    Result.Ok(parsed)
+}
+
+fn split_cols(s: str) -> Vec<str> {
+    let parts = s.split(",")
+    let out: Vec<str> = []
+    for i in 0..parts.len() {
+        let t = parts[i].trim()
+        if !t.is_empty() { out.push(move t) }
+    }
+    out
+}
+
+/// Load CSV or JSON by extension (content sniff fallback).
+fn load(path: str) -> Result<DataFrame, str> needs { std.sys.Fs, std.sys.Env } {
+    load_projected(path, empty_cols())
+}
+
+/// Load with projection pushdown: only `keep` columns materialised
+/// from CSV (empty keep = all columns). CSV is streamed from disk in
+/// ~1 MB record-aligned chunks -- the whole-file text buffer is gone,
+/// peak RSS is the columns + one chunk. JSON falls back to full load.
+fn load_projected(path: str, keep: Vec<str>) -> Result<DataFrame, str> needs { std.sys.Fs, std.sys.Env } {
+    if lower(path).ends_with(".json") { return load_whole_json(path) }
+    let streamed = stream_load_csv(path, keep)?
+    match streamed {
+        Option.Some(df) => Result.Ok(df),
+        Option.None => load_whole_json(path),
+    }
+}
+
+fn load_whole_json(path: str) -> Result<DataFrame, str> needs { std.sys.Fs } {
+    let real = resolve_path(path)
+    let text = std.sys.Fs.read_text(real) ?? return Result.Err("cannot read ${path}")
+    let df = read_json_text(text) ?? return Result.Err("bad JSON in ${path}")
+    Result.Ok(df)
+}
+
+// ---------- streaming CSV file reader ----------
+// Bytes are read into a reusable buffer; an incremental quote-aware
+// scan finds record boundaries so the columnar parser only ever sees
+// whole records. A single record larger than the chunk target simply
+// grows the buffer until it ends (documented limitation).
+
+const CSV_CHUNK_TARGET: u64 = 1048576
+const CSV_READ_SIZE: u64 = 262144
+const CSV_MAX_RECORD_BYTES: u64 = 67108864
+
+struct CsvScan {
+    pos: u64,       // next byte to scan
+    state: u64,     // 0 field-start, 1 in-field, 2 in-quotes, 3 after-quote
+    boundary: u64,  // end of last complete record seen (0 = none)
+}
+
+/// Advance the boundary scan over buf, stopping once a complete record
+/// ends at or after `limit` (limit=1 stops at the first record: header).
+/// Segment-wise with SIMD find_byte: quote-free spans jump straight to
+/// their last newline, quoted spans jump to the closing quote -- no
+/// per-byte loop over the file. Ambiguous tails (split \r\n, split ""
+/// escape) stop the scan until more bytes arrive.
+fn csv_scan_more(mut scan: CsvScan, buf: std.bytes.Bytes, limit: u64) {
+    let view: [u8] = buf.view_of()
+    let n = buf.len()
+    while scan.pos < n && !(scan.boundary >= limit && scan.boundary > 0) {
+        if scan.state == 2 {
+            // In quotes: only the closing quote matters.
+            let q = std.bytes.find_byte(view, scan.pos, n, 34u8)
+            if q >= n { scan.pos = n; break }
+            if q + 1 >= n { scan.pos = q; break } // escape or close?
+            if view[q + 1] == 34u8 { scan.pos = q + 2; continue }
+            scan.state = 3
+            scan.pos = q + 1
+            continue
+        }
+        let q = std.bytes.find_byte(view, scan.pos, n, 34u8)
+        if q == scan.pos {
+            // Quote at cursor: opens only at field start, else literal.
+            if scan.state == 0 { scan.state = 2 }
+            scan.pos = scan.pos + 1
+            continue
+        }
+        // Quote-free segment [pos, q): boundaries are plain newlines.
+        let seg = q
+        if limit <= 1 {
+            let nl = std.bytes.find_byte(view, scan.pos, seg, 10u8)
+            let cr = std.bytes.find_byte(view, scan.pos, seg, 13u8)
+            let first = if nl < cr { nl } else { cr }
+            if first < seg {
+                if view[first] == 13u8 && first + 1 >= n {
+                    scan.pos = first // split \r\n? wait for next byte
+                    break
+                }
+                scan.boundary = if view[first] == 13u8 && view[first + 1] == 10u8 {
+                    first + 2
+                } else { first + 1 }
+                scan.pos = scan.boundary
+                scan.state = 0
+                break
+            }
+            // No newline in segment: fall through to advance below.
+        } else {
+            let last_nl = std.bytes.rfind_byte(view[scan.pos..seg], 10u8)
+            if last_nl is Option.Some(off) {
+                let cand = scan.pos + off + 1
+                if cand > scan.boundary { scan.boundary = cand }
+            }
+            let last_cr = std.bytes.rfind_byte(view[scan.pos..seg], 13u8)
+            if last_cr is Option.Some(off) {
+                let at = scan.pos + off
+                // \r at buffer end may be half of \r\n: not yet a boundary.
+                if at + 1 < n && at + 1 > scan.boundary { scan.boundary = at + 1 }
+            }
+        }
+        if seg >= n && view[n - 1] == 13u8 && scan.boundary < n {
+            scan.pos = n - 1 // re-examine the \r with the next byte
+            break
+        }
+        scan.state = if seg > scan.pos && view[seg - 1] == 44u8 { 0 } else { 1 }
+        if seg == scan.boundary { scan.state = 0 }
+        scan.pos = seg
+    }
+}
+
+struct CsvFileState {
+    buf: std.bytes.Bytes,
+    scan: CsvScan,
+    eof: bool,
+}
+
+fn csv_file_state_new() -> CsvFileState {
+    CsvFileState {
+        buf: std.bytes.Bytes.with_capacity(CSV_CHUNK_TARGET + CSV_READ_SIZE),
+        scan: CsvScan { pos: 0, state: 0, boundary: 0 },
+        eof: false,
+    }
+}
+
+enum CsvHeader {
+    Loader(CsvLoader),
+    Json,
+    Empty,
+}
+
+/// Read until the header record is complete; sniff JSON content
+/// (extensionless .json) from the first non-whitespace byte.
+fn csv_read_header(fd: std.os.Fd, mut st: CsvFileState, path: str, keep: Vec<str>, delim: u8) -> Result<CsvHeader, str> needs { std.sys.Fs } {
+    let sniffed = false
+    let bom_checked = false
+    while true {
+        csv_scan_more(mut st.scan, st.buf, 1)
+        if st.scan.boundary > 0 || st.eof { break }
+        if st.buf.len() > CSV_MAX_RECORD_BYTES {
+            return Result.Err("CSV header exceeds 64MB limit (unterminated quote?) in ${path}")
+        }
+        let got = std.sys.Fs.read_some_max(fd, mut st.buf, CSV_READ_SIZE)
+            ?? return Result.Err("cannot read ${path}")
+        if got == 0 { st.eof = true }
+        if !bom_checked && (st.buf.len() >= 3 || st.eof) {
+            bom_checked = true
+            if st.buf.len() >= 3 {
+                let bv: [u8] = st.buf.view_of()
+                if bv[0] == 239u8 && bv[1] == 187u8 && bv[2] == 191u8 {
+                    st.buf.consume(3)
+                    st.scan.pos = 0
+                    st.scan.state = 0
+                    st.scan.boundary = 0
+                }
+            }
+        }
+        if !sniffed && st.buf.len() > 0 {
+            let view: [u8] = st.buf.view_of()
+            let i: u64 = 0
+            while i < st.buf.len() && (view[i] == 32u8 || view[i] == 9u8
+                || view[i] == 10u8 || view[i] == 13u8) { i = i + 1 }
+            if i < st.buf.len() {
+                sniffed = true
+                if view[i] == 91u8 { return Result.Ok(CsvHeader.Json) }
+            }
+        }
+    }
+    if st.buf.len() == 0 { return Result.Ok(CsvHeader.Empty) }
+    let end = if st.scan.boundary > 0 { st.scan.boundary } else { st.buf.len() }
+    let head_end = end
+    if head_end > 0 && st.buf.view_of()[head_end - 1] == 10u8 { head_end = head_end - 1 }
+    if head_end > 0 && st.buf.view_of()[head_end - 1] == 13u8 { head_end = head_end - 1 }
+    let header_line = st.buf.to_str_range(0, head_end)
+        ?? return Result.Err("bad CSV in ${path}")
+    let loader = csv_loader_new_delim(header_line, keep, delim)
+        ?? return Result.Err("bad CSV in ${path}")
+    st.buf.consume(end)
+    st.scan.pos = 0
+    st.scan.state = 0
+    st.scan.boundary = 0
+    Result.Ok(CsvHeader.Loader(move loader))
+}
+
+/// Next record-aligned chunk of body text with custom target size, or None at EOF.
+fn csv_next_chunk_target(fd: std.os.Fd, mut st: CsvFileState, path: str, target: u64) -> Result<Option<str>, str> needs { std.sys.Fs } {
+    while true {
+        csv_scan_more(mut st.scan, st.buf, target)
+        if st.scan.boundary >= target {
+            let text = st.buf.to_str_range(0, st.scan.boundary)
+                ?? return Result.Err("bad CSV in ${path}")
+            st.buf.consume(st.scan.boundary)
+            st.scan.pos = st.scan.pos - st.scan.boundary
+            st.scan.boundary = 0
+            return Result.Ok(Option.Some(text))
+        }
+        if st.eof {
+            if st.buf.len() == 0 { return Result.Ok(Option.None) }
+            let text = st.buf.to_str_range(0, st.buf.len())
+                ?? return Result.Err("bad CSV in ${path}")
+            st.buf.consume(st.buf.len())
+            st.scan.pos = 0
+            st.scan.boundary = 0
+            return Result.Ok(Option.Some(text))
+        }
+        if st.buf.len() > CSV_MAX_RECORD_BYTES {
+            return Result.Err("CSV record exceeds 64MB limit (unterminated quote?) in ${path}")
+        }
+        let got = std.sys.Fs.read_some_max(fd, mut st.buf, CSV_READ_SIZE)
+            ?? return Result.Err("cannot read ${path}")
+        if got == 0 { st.eof = true }
+    }
+    Result.Ok(Option.None)
+}
+
+/// Next record-aligned chunk of body text, or None at EOF.
+fn csv_next_chunk(fd: std.os.Fd, mut st: CsvFileState, path: str) -> Result<Option<str>, str> needs { std.sys.Fs } {
+    csv_next_chunk_target(fd, mut st, path, CSV_CHUNK_TARGET)
+}
+
+/// Streaming early-stop `head N`: reads small chunks and stops as soon as N rows are loaded.
+fn stream_head_csv(path: str, n: u64) -> Option<Result<DataFrame, str>> needs { std.sys.Fs, std.sys.Env } {
+    let real = resolve_path(path)
+    let fd = std.sys.Fs.open(real, std.sys.OpenHow.Read)
+        ?? return Option.Some(Result.Err("cannot read ${path}"))
+    let result = stream_head_inner(fd, path, n, want_delim())
+    std.sys.Fs.close(move fd) ?? return result
+    result
+}
+
+fn stream_head_inner(fd: std.os.Fd, path: str, n: u64, delim: u8) -> Option<Result<DataFrame, str>> needs { std.sys.Fs } {
+    let st = csv_file_state_new()
+    let header = match csv_read_header(fd, mut st, path, empty_cols(), delim) {
+        Result.Ok(h) => h,
+        Result.Err(msg) => return Option.Some(Result.Err(msg)),
+    }
+    let loader = match header {
+        CsvHeader.Json => return Option.None,
+        CsvHeader.Empty => return Option.Some(Result.Ok(DataFrame.new())),
+        CsvHeader.Loader(l) => l,
+    }
+    let cap = if n < 4096 { n + 16 } else { 4096 }
+    let df = loader.new_frame(cap)
+    if n == 0 { return Option.Some(Result.Ok(df)) }
+    let target: u64 = if n <= 50 { 16384 } else if n <= 500 { 65536 } else { CSV_CHUNK_TARGET }
+    while df.nrows() < n {
+        let chunk = match csv_next_chunk_target(fd, mut st, path, target) {
+            Result.Ok(c) => c,
+            Result.Err(msg) => return Option.Some(Result.Err(msg)),
+        }
+        match chunk {
+            Option.None => break,
+            Option.Some(text) => {
+                loader.feed(mut df, text) ?? return Option.Some(Result.Err("bad CSV in ${path}"))
+            }
+        }
+    }
+    Option.Some(Result.Ok(op_head(move df, n)))
+}
+
+/// Streaming ring-buffer `tail N`: scans chunks while retaining only the last N rows in RAM.
+fn stream_tail_csv(path: str, n: u64) -> Option<Result<DataFrame, str>> needs { std.sys.Fs, std.sys.Env } {
+    let real = resolve_path(path)
+    let fd = std.sys.Fs.open(real, std.sys.OpenHow.Read)
+        ?? return Option.Some(Result.Err("cannot read ${path}"))
+    let result = stream_tail_inner(fd, path, n, want_delim())
+    std.sys.Fs.close(move fd) ?? return result
+    result
+}
+
+fn stream_tail_inner(fd: std.os.Fd, path: str, n: u64, delim: u8) -> Option<Result<DataFrame, str>> needs { std.sys.Fs } {
+    let st = csv_file_state_new()
+    let header = match csv_read_header(fd, mut st, path, empty_cols(), delim) {
+        Result.Ok(h) => h,
+        Result.Err(msg) => return Option.Some(Result.Err(msg)),
+    }
+    let loader = match header {
+        CsvHeader.Json => return Option.None,
+        CsvHeader.Empty => return Option.Some(Result.Ok(DataFrame.new())),
+        CsvHeader.Loader(l) => l,
+    }
+    let kept = loader.new_frame(if n < 4096 { n + 16 } else { 4096 })
+    if n == 0 { return Option.Some(Result.Ok(kept)) }
+    while true {
+        let chunk = match csv_next_chunk(fd, mut st, path) {
+            Result.Ok(c) => c,
+            Result.Err(msg) => return Option.Some(Result.Err(msg)),
+        }
+        let text = match chunk {
+            Option.None => break,
+            Option.Some(t) => t,
+        }
+        let est = text.len() / (loader.header_len + 1) + 16
+        if est > 65536 { est = 65536 }
+        let df = loader.new_frame(est)
+        loader.feed(mut df, text) ?? return Option.Some(Result.Err("bad CSV in ${path}"))
+        let nr = df.nrows()
+        if nr >= n {
+            kept = op_tail(move df, n)
+        } else if nr > 0 {
+            let need_from_kept = if kept.nrows() + nr > n { n - nr } else { kept.nrows() }
+            let base = op_tail(move kept, need_from_kept)
+            for r in 0..nr {
+                for c in 0..base.cols.len() {
+                    base.cols[c].vals.push(df.cols[c].vals[r].clone())
+                    base.cols[c].nulls.push(df.cols[c].nulls[r])
+                }
+            }
+            kept = move base
+        }
+    }
+    Option.Some(Result.Ok(kept))
+}
+
+/// Direct constant-memory streaming emit to stdout or `-o <file>` for row-local
+/// commands (filter, clean, select, dropna, dedupe) and row-local `run` pipelines.
+fn try_stream_direct_emit(cmd: str, a: Vec<str>, out_file: str) -> Option<Result<(), str>> needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
+    if a.len() == 0 { return Option.None }
+    if lower(a[0]).ends_with(".json") { return Option.None }
+    let stages: Vec<str> = []
+    let keep: Vec<str> = []
+    let dedupe_mode = false
+    let dedupe_cols: Vec<str> = []
+    if cmd == "filter" && a.len() >= 2 {
+        stages.push("filter ${a[1]}")
+    } else if cmd == "clean" {
+        if a.len() > 1 { stages.push("clean ${a[1]}") } else { stages.push("clean") }
+    } else if cmd == "select" && a.len() >= 2 {
+        let cols = split_cols(a[1])
+        for k in 0..cols.len() { keep.push(cols[k].clone()) }
+        stages.push("select ${a[1]}")
+    } else if cmd == "dropna" {
+        if a.len() > 1 { stages.push("dropna ${a[1]}") } else { stages.push("dropna") }
+    } else if cmd == "dedupe" {
+        dedupe_mode = true
+        if a.len() > 1 { dedupe_cols = split_cols(a[1]) }
+    } else if cmd == "run" && a.len() >= 2 {
+        let raw = a[1].split("|")
+        for i in 0..raw.len() {
+            let s = trim_all(raw[i])
+            if s.is_empty() { continue }
+            let verb = lower(s.split(" ")[0])
+            if verb != "clean" && verb != "filter" && verb != "where" && verb != "dropna" && verb != "select" {
+                return Option.None
+            }
+            stages.push(move s)
+        }
+        if stages.len() == 0 { return Option.None }
+        keep = pipeline_needed_cols(a[1])
+    } else {
+        return Option.None
+    }
+    let real = resolve_path(a[0])
+    let fd = std.sys.Fs.open(real, std.sys.OpenHow.Read)
+        ?? return Option.Some(Result.Err("cannot read ${a[0]}"))
+    let res = stream_emit_inner(fd, a[0], keep, stages, dedupe_mode, dedupe_cols, out_file, want_delim())
+    std.sys.Fs.close(move fd) ?? return res
+    res
+}
+
+fn stream_emit_inner(fd: std.os.Fd, path: str, keep: Vec<str>, stages: Vec<str>,
+                     dedupe_mode: bool, dedupe_cols: Vec<str>, out_file: str,
+                     delim: u8) -> Option<Result<(), str>> needs { std.sys.Stdio, std.sys.Fs } {
+    let st = csv_file_state_new()
+    let header = match csv_read_header(fd, mut st, path, keep, delim) {
+        Result.Ok(h) => h,
+        Result.Err(msg) => return Option.Some(Result.Err(msg)),
+    }
+    let loader = match header {
+        CsvHeader.Json => return Option.None,
+        CsvHeader.Empty => return Option.Some(Result.Ok(())),
+        CsvHeader.Loader(l) => l,
+    }
+    let out_fd_opt: Option<std.os.Fd> = if !out_file.is_empty() {
+        let ofd = std.sys.Fs.open(out_file, std.sys.OpenHow.Truncate)
+            ?? return Option.Some(Result.Err("cannot write ${out_file}"))
+        Option.Some(move ofd)
+    } else { Option.None }
+
+    let wrote_hdr = false
+    let seen = Set.new<str>()
+    let err_out = ""
+    while true {
+        let chunk = match csv_next_chunk(fd, mut st, path) {
+            Result.Ok(c) => c,
+            Result.Err(msg) => { err_out = msg; break }
+        }
+        let text = match chunk {
+            Option.None => break,
+            Option.Some(t) => t,
+        }
+        let est = text.len() / (loader.header_len + 1) + 16
+        if est > 65536 { est = 65536 }
+        let df = loader.new_frame(est)
+        let feed_ok = true
+        loader.feed(mut df, text) ?? { feed_ok = false }
+        if !feed_ok { err_out = "bad CSV in ${path}"; break }
+        let cur = df
+        for s in 0..stages.len() {
+            cur = match apply_stage(cur, stages[s]) {
+                Result.Ok(next) => next,
+                Result.Err(msg) => { err_out = msg; DataFrame.new() }
+            }
+            if !err_out.is_empty() { break }
+        }
+        if !err_out.is_empty() { break }
+        if dedupe_mode {
+            let cols: Vec<u64> = []
+            if dedupe_cols.len() == 0 {
+                for c in 0..cur.cols.len() { cols.push(c) }
+            } else {
+                for i in 0..dedupe_cols.len() {
+                    let ci = cur.col_index(dedupe_cols[i])
+                    if ci is Option.None { err_out = "dedupe: unknown column ${dedupe_cols[i]}"; break }
+                    cols.push(ci ?? 0)
+                }
+                if !err_out.is_empty() { break }
+            }
+            let mask: Vec<bool> = []
+            for r in 0..cur.nrows() {
+                let key: str = ""
+                for i in 0..cols.len() {
+                    let c = cols[i]
+                    if cur.cols[c].nulls[r] {
+                        key.push("N;")
+                    } else {
+                        let s = lower(trim_all(cur.cols[c].vals[r]))
+                        key.push("V${s.len()}:${s};")
+                    }
+                }
+                mask.push(seen.insert(move key))
+            }
+            cur = compact_mask(move cur, mask)
+        }
+        let out_chunk: str = ""
+        if !wrote_hdr {
+            out_chunk.push(cur.to_csv_header_delim(delim))
+            wrote_hdr = true
+        }
+        out_chunk.push(cur.to_csv_rows_delim(delim))
+        if !out_chunk.is_empty() {
+            if out_fd_opt is Option.Some(ofd) {
+                let wok = true
+                std.sys.Fs.write_all(ofd, std.bytes.of_str(out_chunk)) ?? { wok = false }
+                if !wok { err_out = "cannot write ${out_file}"; break }
+            } else {
+                std.sys.Stdio.write_out(out_chunk) ?? { err_out = "stdout write failed"; break }
+            }
+        }
+    }
+    if err_out.is_empty() && !wrote_hdr {
+        let df0 = loader.new_frame(0)
+        let cur0 = df0
+        for s in 0..stages.len() {
+            cur0 = match apply_stage(cur0, stages[s]) {
+                Result.Ok(next) => next,
+                Result.Err(msg) => { err_out = msg; DataFrame.new() }
+            }
+            if !err_out.is_empty() { break }
+        }
+        if err_out.is_empty() {
+            let hdr_txt = cur0.to_csv_header_delim(delim)
+            if out_fd_opt is Option.Some(ofd) {
+                let _ = try std.sys.Fs.write_all(ofd, std.bytes.of_str(hdr_txt))
+            } else {
+                let _ = try std.sys.Stdio.write_out(hdr_txt)
+            }
+        }
+    }
+    match out_fd_opt {
+        Option.Some(ofd) => { let _ = try std.sys.Fs.close(move ofd) }
+        Option.None => {}
+    }
+    if !err_out.is_empty() { return Option.Some(Result.Err(err_out)) }
+    Option.Some(Result.Ok(()))
+}
+
+/// Single-pass streaming `schema`: infers exact column types and null counts at ~6 MB RSS.
+fn stream_count_csv(path: str) -> Option<Result<str, str>> needs { std.sys.Fs, std.sys.Env } {
+    let real = resolve_path(path)
+    let fd = std.sys.Fs.open(real, std.sys.OpenHow.Read)
+        ?? return Option.Some(Result.Err("cannot read ${path}"))
+    let result = stream_count_inner(fd, path, want_delim())
+    std.sys.Fs.close(move fd) ?? return result
+    result
+}
+
+fn stream_count_inner(fd: std.os.Fd, path: str, delim: u8) -> Option<Result<str, str>> needs { std.sys.Fs } {
+    let st = csv_file_state_new()
+    let header = match csv_read_header(fd, mut st, path, empty_cols(), delim) {
+        Result.Ok(h) => h,
+        Result.Err(msg) => return Option.Some(Result.Err(msg)),
+    }
+    let loader = match header {
+        CsvHeader.Json => return Option.None,
+        CsvHeader.Empty => return Option.Some(Result.Ok("0\n")),
+        CsvHeader.Loader(l) => l,
+    }
+    let total_rows: u64 = 0
+    while true {
+        let chunk = match csv_next_chunk(fd, mut st, path) {
+            Result.Ok(c) => c,
+            Result.Err(msg) => return Option.Some(Result.Err(msg)),
+        }
+        let text = match chunk {
+            Option.None => break,
+            Option.Some(t) => t,
+        }
+        let est_rows = text.len() / (loader.header_len + 1) + 16
+        if est_rows > 65536 { est_rows = 65536 }
+        let df = loader.new_frame(est_rows)
+        loader.feed(mut df, text) ?? return Option.Some(Result.Err("bad CSV in ${path}"))
+        total_rows = total_rows + df.nrows()
+    }
+    Option.Some(Result.Ok("${total_rows}\n"))
+}
+
+fn stream_schema_csv(path: str) -> Option<Result<str, str>> needs { std.sys.Fs, std.sys.Env } {
+    let real = resolve_path(path)
+    let fd = std.sys.Fs.open(real, std.sys.OpenHow.Read)
+        ?? return Option.Some(Result.Err("cannot read ${path}"))
+    let result = stream_schema_inner(fd, path, want_delim())
+    std.sys.Fs.close(move fd) ?? return result
+    result
+}
+
+fn stream_schema_inner(fd: std.os.Fd, path: str, delim: u8) -> Option<Result<str, str>> needs { std.sys.Fs } {
+    let st = csv_file_state_new()
+    let header = match csv_read_header(fd, mut st, path, empty_cols(), delim) {
+        Result.Ok(h) => h,
+        Result.Err(msg) => return Option.Some(Result.Err(msg)),
+    }
+    let loader = match header {
+        CsvHeader.Json => return Option.None,
+        CsvHeader.Empty => return Option.Some(Result.Ok("rows=0 cols=0\n")),
+        CsvHeader.Loader(l) => l,
+    }
+    let sample = loader.new_frame(0)
+    let ncols = sample.cols.len()
+    let names: Vec<str> = []
+    let nulls: Vec<u64> = []
+    let seen: Vec<u64> = []
+    let can_int: Vec<bool> = []
+    let can_float: Vec<bool> = []
+    let can_bool: Vec<bool> = []
+    let can_date: Vec<bool> = []
+    for c in 0..ncols {
+        names.push(sample.cols[c].name.clone())
+        nulls.push(0)
+        seen.push(0)
+        can_int.push(true)
+        can_float.push(true)
+        can_bool.push(true)
+        can_date.push(true)
+    }
+    let total_rows: u64 = 0
+    while true {
+        let chunk = match csv_next_chunk(fd, mut st, path) {
+            Result.Ok(c) => c,
+            Result.Err(msg) => return Option.Some(Result.Err(msg)),
+        }
+        let text = match chunk {
+            Option.None => break,
+            Option.Some(t) => t,
+        }
+        let est_rows = text.len() / (loader.header_len + 1) + 16
+        if est_rows > 65536 { est_rows = 65536 }
+        let df = loader.new_frame(est_rows)
+        loader.feed(mut df, text) ?? return Option.Some(Result.Err("bad CSV in ${path}"))
+        let nr = df.nrows()
+        total_rows = total_rows + nr
+        for c in 0..ncols {
+            let need_type = can_int[c] || can_float[c] || can_bool[c] || can_date[c]
+            for r in 0..nr {
+                if df.cols[c].nulls[r] {
+                    nulls[c] = nulls[c] + 1
+                    continue
+                }
+                seen[c] = seen[c] + 1
+                if !need_type { continue }
+                let v = df.cols[c].vals[r].trim()
+                if can_int[c] && !is_int_text(v) { can_int[c] = false }
+                if can_float[c] && !can_int[c] && parse_num(v).is_none() { can_float[c] = false }
+                if can_bool[c] {
+                    let lv = lower(v)
+                    if lv != "true" && lv != "false" { can_bool[c] = false }
+                }
+                if can_date[c] && parse_date_iso(v).is_empty() { can_date[c] = false }
+                if !can_int[c] && !can_float[c] && !can_bool[c] && !can_date[c] { need_type = false }
+            }
+        }
+    }
+    let out: str = "rows=${total_rows} cols=${ncols}\n"
+    for c in 0..ncols {
+        let kind = if seen[c] == 0 { "str" }
+            else if can_int[c] { "int" }
+            else if can_float[c] { "float" }
+            else if can_bool[c] { "bool" }
+            else if can_date[c] { "date" }
+            else { "str" }
+        out.push("${names[c]}\t${kind}\tnulls=${nulls[c]}\n")
+    }
+    Option.Some(Result.Ok(out))
+}
+
+/// Streaming row-local pipeline with early-stop `head N`:
+/// [clean|filter|where|dropna|select]* | head N
+fn stream_row_head_pipeline(path: str, keep: Vec<str>, pre_stages: Vec<str>,
+                            limit: u64) -> Option<Result<DataFrame, str>> needs { std.sys.Fs, std.sys.Env } {
+    let real = resolve_path(path)
+    let fd = std.sys.Fs.open(real, std.sys.OpenHow.Read)
+        ?? return Option.Some(Result.Err("cannot read ${path}"))
+    let result = stream_row_head_inner(fd, path, keep, pre_stages, limit, want_delim())
+    std.sys.Fs.close(move fd) ?? return result
+    result
+}
+
+fn stream_row_head_inner(fd: std.os.Fd, path: str, keep: Vec<str>, pre_stages: Vec<str>,
+                         limit: u64, delim: u8) -> Option<Result<DataFrame, str>> needs { std.sys.Fs } {
+    let st = csv_file_state_new()
+    let header = match csv_read_header(fd, mut st, path, keep, delim) {
+        Result.Ok(h) => h,
+        Result.Err(msg) => return Option.Some(Result.Err(msg)),
+    }
+    let loader = match header {
+        CsvHeader.Json => return Option.None,
+        CsvHeader.Empty => return Option.Some(Result.Ok(DataFrame.new())),
+        CsvHeader.Loader(l) => l,
+    }
+    let acc = DataFrame.new()
+    let have_schema = false
+    let target: u64 = if limit <= 100 { 65536 } else { CSV_CHUNK_TARGET }
+    while !have_schema || acc.nrows() < limit {
+        let chunk = match csv_next_chunk_target(fd, mut st, path, target) {
+            Result.Ok(c) => c,
+            Result.Err(msg) => return Option.Some(Result.Err(msg)),
+        }
+        let text = match chunk {
+            Option.None => break,
+            Option.Some(t) => t,
+        }
+        let est_rows = text.len() / (loader.header_len + 1) + 16
+        if est_rows > 65536 { est_rows = 65536 }
+        let df = loader.new_frame(est_rows)
+        loader.feed(mut df, text) ?? return Option.Some(Result.Err("bad CSV in ${path}"))
+        let cur = df
+        for s in 0..pre_stages.len() {
+            cur = match apply_stage(cur, pre_stages[s]) {
+                Result.Ok(next) => next,
+                Result.Err(msg) => return Option.Some(Result.Err(msg)),
+            }
+        }
+        if !have_schema {
+            have_schema = true
+            for c in 0..cur.cols.len() {
+                acc.add_col(cur.cols[c].name, [], [])
+            }
+        }
+        let need = if limit > acc.nrows() { limit - acc.nrows() } else { 0 }
+        let take = if cur.nrows() < need { cur.nrows() } else { need }
+        for r in 0..take {
+            for c in 0..cur.cols.len() {
+                acc.cols[c].vals.push(cur.cols[c].vals[r].clone())
+                acc.cols[c].nulls.push(cur.cols[c].nulls[r])
+            }
+        }
+    }
+    if !have_schema {
+        let df = loader.new_frame(0)
+        let cur = df
+        for s in 0..pre_stages.len() {
+            cur = match apply_stage(cur, pre_stages[s]) {
+                Result.Ok(next) => next,
+                Result.Err(msg) => return Option.Some(Result.Err(msg)),
+            }
+        }
+        return Option.Some(Result.Ok(cur))
+    }
+    Option.Some(Result.Ok(acc))
+}
+
+/// Materialised streaming load. Ok(None) = JSON content, caller falls back.
+fn stream_load_csv(path: str, keep: Vec<str>) -> Result<Option<DataFrame>, str> needs { std.sys.Fs, std.sys.Env } {
+    let real = resolve_path(path)
+    let fd = std.sys.Fs.open(real, std.sys.OpenHow.Read)
+        ?? return Result.Err("cannot read ${path}")
+    let result = stream_load_inner(fd, path, keep, want_delim())
+    std.sys.Fs.close(move fd) ?? return result
+    result
+}
+
+fn stream_load_inner(fd: std.os.Fd, path: str, keep: Vec<str>, delim: u8) -> Result<Option<DataFrame>, str> needs { std.sys.Fs } {
+    let st = csv_file_state_new()
+    let header = csv_read_header(fd, mut st, path, keep, delim)?
+    let loader = match header {
+        CsvHeader.Json => return Result.Ok(Option.None),
+        CsvHeader.Empty => return Result.Ok(Option.Some(DataFrame.new())),
+        CsvHeader.Loader(l) => l,
+    }
+    let size = std.sys.Fs.size(fd) ?? 0
+    let est_rows = size / (loader.header_len + 1) + 16
+    if est_rows > 65536 { est_rows = 65536 }
+    let df = loader.new_frame(est_rows)
+    while true {
+        let chunk = csv_next_chunk(fd, mut st, path)?
+        match chunk {
+            Option.None => break,
+            Option.Some(text) => {
+                loader.feed(mut df, text) ?? return Result.Err("bad CSV in ${path}")
+            }
+        }
+    }
+    Result.Ok(Option.Some(df))
+}
+
+/// Chunked groupby over a CSV file: row-local pre-stages (clean /
+/// filter / dropna / select) run per chunk frame, partial aggregates
+/// merge in GroupAgg state, so peak RSS is one chunk + the groups --
+/// independent of file size. None = not applicable (JSON), caller
+/// falls back to the materialised path.
+fn stream_groupby(path: str, keep: Vec<str>, pre_stages: Vec<str>,
+                  key_col: str, agg: str, val_col: str,
+                  err_msg: str) -> Option<Result<DataFrame, str>> needs { std.sys.Fs, std.sys.Env } {
+    if lower(path).ends_with(".json") { return Option.None }
+    let real = resolve_path(path)
+    let fd = std.sys.Fs.open(real, std.sys.OpenHow.Read)
+        ?? return Option.Some(Result.Err("cannot read ${path}"))
+    let result = stream_groupby_inner(fd, path, keep, pre_stages, key_col, agg, val_col, err_msg, want_delim())
+    std.sys.Fs.close(move fd) ?? return result
+    result
+}
+
+fn stream_groupby_inner(fd: std.os.Fd, path: str, keep: Vec<str>, pre_stages: Vec<str>,
+                        key_col: str, agg: str, val_col: str,
+                        err_msg: str, delim: u8) -> Option<Result<DataFrame, str>> needs { std.sys.Fs } {
+    let st = csv_file_state_new()
+    let header = match csv_read_header(fd, mut st, path, keep, delim) {
+        Result.Ok(h) => h,
+        Result.Err(msg) => return Option.Some(Result.Err(msg)),
+    }
+    let loader = match header {
+        CsvHeader.Json => return Option.None,
+        CsvHeader.Empty => {
+            // No header at all: same failure as materialised groupby.
+            let df = DataFrame.new()
+            let state = group_agg_new(agg)
+            state.add(mut df, key_col, val_col) ?? return Option.Some(Result.Err(err_msg.clone()))
+            return Option.Some(Result.Err(err_msg.clone()))
+        }
+        CsvHeader.Loader(l) => l,
+    }
+    let state = group_agg_new(agg)
+    let seen_chunk = false
+    while true {
+        let chunk = match csv_next_chunk(fd, mut st, path) {
+            Result.Ok(c) => c,
+            Result.Err(msg) => return Option.Some(Result.Err(msg)),
+        }
+        let text = match chunk {
+            Option.None => break,
+            Option.Some(t) => t,
+        }
+        seen_chunk = true
+        let est_rows = text.len() / (loader.header_len + 1) + 16
+        let df = loader.new_frame(est_rows)
+        loader.feed(mut df, text) ?? return Option.Some(Result.Err("bad CSV in ${path}"))
+        let cur = df
+        for s in 0..pre_stages.len() {
+            cur = match apply_stage(cur, pre_stages[s]) {
+                Result.Ok(next) => next,
+                Result.Err(msg) => return Option.Some(Result.Err(msg)),
+            }
+        }
+        state.add(mut cur, key_col, val_col) ?? return Option.Some(Result.Err(err_msg.clone()))
+    }
+    if !seen_chunk {
+        // Header-only file: still validate columns, produce 0 groups.
+        let df = loader.new_frame(0)
+        let cur = df
+        for s in 0..pre_stages.len() {
+            cur = match apply_stage(cur, pre_stages[s]) {
+                Result.Ok(next) => next,
+                Result.Err(msg) => return Option.Some(Result.Err(msg)),
+            }
+        }
+        state.add(mut cur, key_col, val_col) ?? return Option.Some(Result.Err(err_msg.clone()))
+    }
+    let out = state.finish() ?? return Option.Some(Result.Err(err_msg.clone()))
+    Option.Some(Result.Ok(out))
+}
+
+/// Streaming execution for pipelines shaped
+///   [clean|filter|dropna|select]* | groupby ... | [any stages]*
+/// Post-groupby stages run on the small aggregated frame. Anything
+/// else (dedupe/fillna/sort/head before groupby, pivot, unknown verb)
+/// returns None and the materialised path handles it unchanged.
+fn try_stream_pipeline(path: str, pipeline: str) -> Option<Result<DataFrame, str>> needs { std.sys.Fs, std.sys.Env } {
+    if lower(path).ends_with(".json") { return Option.None }
+    let raw = pipeline.split("|")
+    let stages: Vec<str> = []
+    for i in 0..raw.len() {
+        let s = trim_all(raw[i])
+        if !s.is_empty() { stages.push(move s) }
+    }
+    let group_at: i64 = -1
+    let head_at: i64 = -1
+    for i in 0..stages.len() {
+        let verb = lower(stages[i].split(" ")[0])
+        if !is_stage_verb(verb) { return Option.None }
+        if verb == "groupby" && group_at < 0 { group_at = i.to_i64() }
+        if verb == "head" && head_at < 0 { head_at = i.to_i64() }
+    }
+    if group_at < 0 {
+        // Streaming early-stop path: [clean|filter|where|dropna|select]* | head N [| post*]
+        if head_at < 0 { return Option.None }
+        let h = head_at.to_u64()
+        let pre: Vec<str> = []
+        for i in 0..h {
+            let verb = lower(stages[i].split(" ")[0])
+            if verb != "clean" && verb != "filter" && verb != "where"
+                && verb != "dropna" && verb != "select" {
+                return Option.None
+            }
+            pre.push(stages[i].clone())
+        }
+        let hwords = stages[h].split(" ")
+        let limit: u64 = if hwords.len() > 1 { std.num.parse_u64(hwords[1]) ?? return Option.None } else { 10 }
+        let partial = stream_row_head_pipeline(path, pipeline_needed_cols(pipeline), pre, limit)?
+        let df = match partial {
+            Result.Ok(d) => d,
+            Result.Err(msg) => return Option.Some(Result.Err(msg)),
+        }
+        if h + 1 >= stages.len() { return Option.Some(Result.Ok(df)) }
+        let post: Vec<str> = []
+        for i in h + 1..stages.len() { post.push(stages[i].clone()) }
+        return Option.Some(run_pipeline(move df, std.text.join(post, " | ")))
+    }
+    let g = group_at.to_u64()
+    let pre: Vec<str> = []
+    for i in 0..g {
+        let verb = lower(stages[i].split(" ")[0])
+        if verb != "clean" && verb != "filter" && verb != "where"
+            && verb != "dropna" && verb != "select" {
+            return Option.None
+        }
+        pre.push(stages[i].clone())
+    }
+    let words = stages[g].split(" ")
+    if words.len() < 3 { return Option.None }
+    let val = if words.len() > 3 { words[3].clone() } else { "" }
+    let grouped = stream_groupby(path, pipeline_needed_cols(pipeline), pre,
+        words[1], lower(words[2]), val, "groupby failed: ${stages[g]}")?
+    let df = match grouped {
+        Result.Ok(d) => d,
+        Result.Err(msg) => return Option.Some(Result.Err(msg)),
+    }
+    if g + 1 >= stages.len() { return Option.Some(Result.Ok(df)) }
+    let post: Vec<str> = []
+    for i in g + 1..stages.len() { post.push(stages[i].clone()) }
+    Option.Some(run_pipeline(move df, std.text.join(post, " | ")))
+}
+
+/// Columns a pipeline actually needs from the source file. Empty result
+/// means "all" (output retains every column, or dedupe/dropna over all).
+/// When a later stage reduces columns (groupby/pivot/select), cleaning
+/// or parsing unreferenced columns is wasted work -- prune them at load,
+/// like pandas usecols / polars projection pushdown.
+fn pipeline_needed_cols(pipeline: str) -> Vec<str> {
+    let stages = pipeline.split("|")
+    let reduces = false
+    let needed: Vec<str> = []
+    for i in 0..stages.len() {
+        let stage = trim_all(stages[i])
+        if stage.is_empty() { continue }
+        let words = stage.split(" ")
+        let verb = lower(words[0])
+        if verb == "groupby" || verb == "pivot" || verb == "select" { reduces = true }
+        if (verb == "dedupe" || verb == "dropna") && words.len() < 2 {
+            return empty_cols()
+        }
+        if verb == "filter" || verb == "where" {
+            let expr: str = ""
+            for k in 1..words.len() {
+                if k > 1 { expr.push(" ") }
+                expr.push(words[k])
+            }
+            let parsed = parse_filter_expr(expr) ?? continue
+            needed.push(parsed.0)
+        } else if verb == "groupby" && words.len() >= 2 {
+            needed.push(words[1].clone())
+            if words.len() > 3 { needed.push(words[3].clone()) }
+        } else if verb == "pivot" && words.len() >= 3 {
+            needed.push(words[1].clone())
+            needed.push(words[2].clone())
+            if words.len() > 4 { needed.push(words[4].clone()) }
+        } else if verb == "select" && words.len() >= 2 {
+            let cols = split_cols(words[1])
+            for k in 0..cols.len() { needed.push(cols[k].clone()) }
+        } else if verb == "sort" && words.len() >= 2 {
+            needed.push(words[1].clone())
+        } else if (verb == "dedupe" || verb == "dropna") && words.len() >= 2 {
+            let cols = split_cols(words[1])
+            for k in 0..cols.len() { needed.push(cols[k].clone()) }
+        } else if verb == "fillna" && words.len() >= 2 {
+            needed.push(words[1].clone())
+        } else if verb == "clean" && words.len() >= 2 {
+            needed.push(words[1].clone())
+        }
+    }
+    if !reduces || needed.len() == 0 { return empty_cols() }
+    needed
+}
+
+/// BloodSheet workbook JSON: {"sheets":[{"name":..,"cells":{"A1":{"raw":..,"value":..}}}]}
+/// Also accepts plain CSV (BloodSheet eval/export output).
+fn load_sheet(path: str, sheet: str) -> Result<DataFrame, str> needs { std.sys.Fs, std.sys.Env } {
+    if !lower(path).ends_with(".json") {
+        // BloodSheet CSV export: streamed chunked read like any CSV.
+        return load(path)
+    }
+    let text = std.sys.Fs.read_text(path) ?? return Result.Err("cannot read ${path}")
+    let cells = extract_workbook_cells(text, sheet)
+    if cells.len() == 0 { return Result.Err("no cells found for sheet ${sheet} in ${path}") }
+    let max_r: u64 = 0
+    let max_c: u64 = 0
+    for i in 0..cells.len() {
+        let rc = parse_addr(cells[i].0)
+        if rc.1 + 1 > max_r { max_r = rc.1 + 1 }
+        if rc.0 + 1 > max_c { max_c = rc.0 + 1 }
+    }
+    if max_r > 1000000 || max_c > 16384 || max_r * max_c > 20000000 {
+        return Result.Err("sheet grid too large (${max_r}x${max_c}, max 20M cells)")
+    }
+    let rows: Vec<Vec<str>> = []
+    for r in 0..max_r {
+        let line: Vec<str> = []
+        for c in 0..max_c { line.push("") }
+        rows.push(move line)
+    }
+    for i in 0..cells.len() {
+        let rc = parse_addr(cells[i].0)
+        rows[rc.1][rc.0] = cells[i].1.clone()
+    }
+    Result.Ok(from_rows(rows, true))
+}
+
+fn is_valid_cell_addr(addr: str) -> bool {
+    if addr.len() < 2 || addr.len() > 11 { return false }
+    let j: u64 = 0
+    while j < addr.len() && is_alpha(addr.byte(j)) { j = j + 1 }
+    if j == 0 || j > 3 || j >= addr.len() { return false }
+    let k = j
+    while k < addr.len() && is_digit(addr.byte(k)) { k = k + 1 }
+    if k != addr.len() { return false }
+    let row = std.num.parse_u64(addr[j..addr.len()].clone()) ?? 0
+    if row == 0 || row > 1048576 { return false }
+    let col: u64 = 0
+    for m in 0..j {
+        col = col * 26 + (upper(addr[m..m + 1].clone()).byte(0) - 64u8).to_u64()
+    }
+    col >= 1 && col <= 16384
+}
+
+fn skip_json_val(mut p: JsonParser) {
+    p.skip_ws()
+    let c = p.peek()
+    if c == 34u8 {
+        let _ = p.parse_string() ?? ""
+        return
+    }
+    if c == 123u8 || c == 91u8 {
+        let open = c
+        let close = if c == 123u8 { 125u8 } else { 93u8 }
+        let depth: u64 = 0
+        while p.i < p.s.len() {
+            let ch = p.s.byte(p.i)
+            if ch == 34u8 {
+                let _ = p.parse_string() ?? ""
+                continue
+            }
+            if ch == open { depth = depth + 1 }
+            else if ch == close {
+                depth = depth - 1
+                p.i = p.i + 1
+                if depth == 0 { return }
+                continue
+            }
+            p.i = p.i + 1
+        }
+        return
+    }
+    while p.i < p.s.len() {
+        let ch = p.s.byte(p.i)
+        if ch == 44u8 || ch == 125u8 || ch == 93u8 || ch == 32u8 || ch == 9u8 || ch == 10u8 || ch == 13u8 { return }
+        p.i = p.i + 1
+    }
+}
+
+fn slice_balanced_obj(text: str, start_brace: u64) -> str {
+    let p = JsonParser { s: text.clone(), i: start_brace }
+    let depth: u64 = 0
+    while p.i < p.s.len() {
+        let ch = p.s.byte(p.i)
+        if ch == 34u8 {
+            let _ = p.parse_string() ?? ""
+            continue
+        }
+        if ch == 123u8 { depth = depth + 1 }
+        else if ch == 125u8 {
+            depth = depth - 1
+            p.i = p.i + 1
+            if depth == 0 {
+                return text[start_brace..p.i].clone()
+            }
+            continue
+        }
+        p.i = p.i + 1
+    }
+    ""
+}
+
+pub fn extract_workbook_cells(text: str, sheet: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    let cells_obj = find_sheet_cells_obj(text, sheet)
+    if cells_obj.len() < 2 { return out }
+
+    let p = JsonParser { s: cells_obj, i: 1 }
+    while p.i < p.s.len() {
+        p.skip_ws()
+        if p.peek() == 125u8 || p.peek() == 0u8 { break }
+        if p.peek() != 34u8 { break }
+        let addr = p.parse_string() ?? break
+        p.skip_ws()
+        if p.peek() != 58u8 { break }
+        p.i = p.i + 1
+        p.skip_ws()
+        if p.peek() == 123u8 {
+            p.i = p.i + 1
+            let raw_val = ""
+            let has_raw = false
+            let comp_val = ""
+            let has_val = false
+            while p.i < p.s.len() {
+                p.skip_ws()
+                if p.peek() == 125u8 { p.i = p.i + 1; break }
+                if p.peek() != 34u8 { break }
+                let fk = p.parse_string() ?? break
+                p.skip_ws()
+                if p.peek() != 58u8 { break }
+                p.i = p.i + 1
+                p.skip_ws()
+                if fk == "raw" || fk == "value" {
+                    let vtxt = ""
+                    let ok_val = false
+                    if p.peek() == 34u8 {
+                        vtxt = p.parse_string() ?? ""
+                        ok_val = true
+                    } else if p.peek() == 123u8 || p.peek() == 91u8 {
+                        skip_json_val(mut p)
+                    } else {
+                        let pv = p.parse_value() ?? ("", true)
+                        if !pv.1 {
+                            vtxt = pv.0.clone()
+                            ok_val = true
+                        }
+                    }
+                    if ok_val {
+                        if fk == "value" { comp_val = vtxt; has_val = true }
+                        else { raw_val = vtxt; has_raw = true }
+                    }
+                } else {
+                    skip_json_val(mut p)
+                }
+                p.skip_ws()
+                if p.peek() == 44u8 { p.i = p.i + 1 }
+            }
+            if is_valid_cell_addr(addr) {
+                if has_val { out.push((addr, comp_val)) }
+                else if has_raw { out.push((addr, raw_val)) }
+            }
+        } else if p.peek() == 34u8 {
+            let sv = p.parse_string() ?? ""
+            if is_valid_cell_addr(addr) { out.push((addr, sv)) }
+        } else {
+            skip_json_val(mut p)
+        }
+        p.skip_ws()
+        if p.peek() == 44u8 { p.i = p.i + 1 }
+    }
+    out
+}
+
+fn find_sheet_cells_obj(text: str, want_sheet: str) -> str {
+    // Structural walk of top-level workbook object -> "sheets": [ { "name": ..., "cells": { ... } } ]
+    // Immune to cell values containing "name":"Target" and handles any key order.
+    let p = JsonParser { s: text.clone(), i: 0 }
+    p.skip_ws()
+    if p.peek() != 123u8 { return "" }
+    p.i = p.i + 1
+    let fallback_cells = ""
+    while p.i < p.s.len() {
+        p.skip_ws()
+        if p.peek() == 125u8 || p.peek() == 0u8 { break }
+        if p.peek() != 34u8 { break }
+        let k = p.parse_string() ?? break
+        p.skip_ws()
+        if p.peek() != 58u8 { break }
+        p.i = p.i + 1
+        p.skip_ws()
+        if k == "cells" && p.peek() == 123u8 {
+            fallback_cells = slice_balanced_obj(text, p.i)
+            skip_json_val(mut p)
+        } else if k == "sheets" && p.peek() == 91u8 {
+            p.i = p.i + 1
+            while p.i < p.s.len() {
+                p.skip_ws()
+                if p.peek() == 93u8 || p.peek() == 0u8 { p.i = p.i + 1; break }
+                if p.peek() != 123u8 { break }
+                let sh_obj = slice_balanced_obj(text, p.i)
+                skip_json_val(mut p)
+                let parsed = parse_sheet_obj_name_cells(sh_obj)
+                if want_sheet.is_empty() || parsed.0 == want_sheet {
+                    return parsed.1
+                }
+                p.skip_ws()
+                if p.peek() == 44u8 { p.i = p.i + 1 }
+            }
+            return ""
+        } else {
+            skip_json_val(mut p)
+        }
+        p.skip_ws()
+        if p.peek() == 44u8 { p.i = p.i + 1 }
+    }
+    fallback_cells
+}
+
+fn parse_sheet_obj_name_cells(sh_obj: str) -> (str, str) {
+    let p = JsonParser { s: sh_obj.clone(), i: 1 }
+    let sname = ""
+    let scells = ""
+    while p.i < p.s.len() {
+        p.skip_ws()
+        if p.peek() == 125u8 || p.peek() == 0u8 { break }
+        if p.peek() != 34u8 { break }
+        let k = p.parse_string() ?? break
+        p.skip_ws()
+        if p.peek() != 58u8 { break }
+        p.i = p.i + 1
+        p.skip_ws()
+        if k == "name" && p.peek() == 34u8 {
+            sname = p.parse_string() ?? ""
+        } else if k == "cells" && p.peek() == 123u8 {
+            scells = slice_balanced_obj(sh_obj, p.i)
+            skip_json_val(mut p)
+        } else {
+            skip_json_val(mut p)
+        }
+        p.skip_ws()
+        if p.peek() == 44u8 { p.i = p.i + 1 }
+    }
+    (sname, scells)
+}
+
+fn parse_addr(addr: str) -> (u64, u64) {
+    let col: u64 = 0
+    let i: u64 = 0
+    while i < addr.len() && is_alpha(addr.byte(i)) {
+        col = col * 26 + (upper(addr[i..i + 1].clone()).byte(0) - 64u8).to_u64()
+        i = i + 1
+    }
+    let row = std.num.parse_u64(addr[i..addr.len()].clone()) ?? 1
+    (if col == 0 { 0 } else { col - 1 }, if row == 0 { 0 } else { row - 1 })
+}
+
+/// DataFrame -> BloodSheet workbook JSON (sheet with raw cells).
+pub fn workbook_json(df: DataFrame, sheet: str) -> str {
+    let out: str = "{\"sheets\":[{\"name\":"
+    out.push(json_quote(sheet))
+    out.push(",\"cells\":{")
+    let rows = df.to_rows()
+    let first = true
+    for r in 0..rows.len() {
+        for c in 0..rows[r].len() {
+            if rows[r][c].is_empty() { continue }
+            if !first { out.push(",") }
+            first = false
+            out.push(json_quote(addr_name(c, r)))
+            out.push(":{\"raw\":")
+            out.push(json_quote(rows[r][c]))
+            out.push("}")
+        }
+    }
+    out.push("}}]}\n")
+    out
+}
+
+fn addr_name(col: u64, row: u64) -> str {
+    let n = col + 1
+    let rev: Vec<u8> = []
+    while n > 0 {
+        let r = (n - 1) % 26
+        rev.push((65 + r).to_u8())
+        n = (n - 1) / 26
+    }
+    let b = std.bytes.Bytes.new()
+    let i = rev.len()
+    while i > 0 { i = i - 1; b.push_byte(rev[i]) }
+    let s = b.to_str() ?? ""
+    std.text.push_u64(mut s, row + 1)
+    s
+}
+
+// ---------- lazy-ish pipeline ----------
+
+/// "clean | filter amount>100 | groupby city sum amount | sort amount_sum desc | head 5"
+/// Stages parsed first (plan), then executed left-to-right; unknown stage
+/// fails before any output. This is the lazy query surface v1.
+pub fn run_pipeline(move df: DataFrame, pipeline: str) -> Result<DataFrame, str> {
+    let stages = pipeline.split("|")
+    let plan: Vec<str> = []
+    for i in 0..stages.len() {
+        let s = trim_all(stages[i])
+        if s.is_empty() { continue }
+        let verb = lower(s.split(" ")[0])
+        if !is_stage_verb(verb) {
+            return Result.Err("unknown pipeline stage: ${s}")
+        }
+        plan.push(move s)
+    }
+    let cur = df
+    for i in 0..plan.len() {
+        cur = apply_stage(cur, plan[i])?
+    }
+    Result.Ok(cur)
+}
+
+fn is_stage_verb(v: str) -> bool {
+    v == "clean" || v == "filter" || v == "where" || v == "select" || v == "sort"
+        || v == "groupby" || v == "pivot" || v == "dedupe" || v == "dropna"
+        || v == "fillna" || v == "head" || v == "tail"
+}
+
+fn apply_stage(move df: DataFrame, stage: str) -> Result<DataFrame, str> {
+    let words = stage.split(" ")
+    let verb = lower(words[0])
+    if verb == "clean" {
+        let only = if words.len() > 1 { words[1].clone() } else { "" }
+        let out = op_clean(move df, only) ?? return Result.Err("clean failed: ${stage}")
+        return Result.Ok(out)
+    }
+    if verb == "filter" || verb == "where" {
+        let expr: str = ""
+        for k in 1..words.len() {
+            if k > 1 { expr.push(" ") }
+            expr.push(words[k])
+        }
+        let out = op_filter(move df, expr) ?? return Result.Err("filter failed: ${stage}")
+        return Result.Ok(out)
+    }
+    if verb == "select" {
+        if words.len() < 2 { return Result.Err("select needs cols: ${stage}") }
+        let out = op_select(df, split_cols(words[1])) ?? return Result.Err("select failed: ${stage}")
+        return Result.Ok(out)
+    }
+    if verb == "sort" {
+        if words.len() < 2 { return Result.Err("sort needs col: ${stage}") }
+        let desc = words.len() > 2 && lower(words[2]) == "desc"
+        let out = op_sort(move df, words[1], desc) ?? return Result.Err("sort failed: ${stage}")
+        return Result.Ok(out)
+    }
+    if verb == "groupby" {
+        if words.len() < 3 { return Result.Err("groupby needs key agg [col]: ${stage}") }
+        let val = if words.len() > 3 { words[3].clone() } else { "" }
+        let out = op_groupby(mut df, words[1], lower(words[2]), val) ?? return Result.Err("groupby failed: ${stage}")
+        return Result.Ok(out)
+    }
+    if verb == "pivot" {
+        if words.len() < 4 { return Result.Err("pivot needs key col agg [val]: ${stage}") }
+        let val = if words.len() > 4 { words[4].clone() } else { "" }
+        let out = op_pivot(mut df, words[1], words[2], lower(words[3]), val) ?? return Result.Err("pivot failed: ${stage}")
+        return Result.Ok(out)
+    }
+    if verb == "dedupe" {
+        let subset = if words.len() > 1 { split_cols(words[1]) } else { empty_cols() }
+        let out = op_dedupe(move df, subset) ?? return Result.Err("dedupe failed: ${stage}")
+        return Result.Ok(out)
+    }
+    if verb == "dropna" {
+        let subset = if words.len() > 1 { split_cols(words[1]) } else { empty_cols() }
+        let out = op_dropna(move df, subset) ?? return Result.Err("dropna failed: ${stage}")
+        return Result.Ok(out)
+    }
+    if verb == "fillna" {
+        if words.len() < 3 { return Result.Err("fillna needs col value: ${stage}") }
+        let out = op_fillna(move df, words[1], words[2]) ?? return Result.Err("fillna failed: ${stage}")
+        return Result.Ok(out)
+    }
+    if verb == "head" {
+        let n = if words.len() > 1 { std.num.parse_u64(words[1]) ?? 10 } else { 10 }
+        return Result.Ok(op_head(move df, n))
+    }
+    if verb == "tail" {
+        let n = if words.len() > 1 { std.num.parse_u64(words[1]) ?? 10 } else { 10 }
+        return Result.Ok(op_tail(move df, n))
+    }
+    Result.Err("unknown pipeline stage: ${stage}")
+}
+
+fn demo_text() -> str {
+    let csv = "name,city,amount,phone,order_date\n  aarav  mehta , hyderabad ,\"₹1,250\",098765 43210,05/01/2026\nPriya Sharma,DELHI,\"₹2,000\",+91 98111 22222,2026-01-06\naarav mehta,Hyderabad,750,9876543210,07 Jan 2026\nRahul Verma, delhi ,\"₹500\",9811122222,08-01-2026\nPriya Sharma,DELHI,\"₹2,000\",+91 98111 22222,2026-01-06\n"
+    let df = read_csv_text(csv) ?? return "demo failed\n"
+    let cleaned = op_clean(move df, "") ?? return "demo clean failed\n"
+    let deduped = op_dedupe(move cleaned, empty_cols()) ?? return "demo dedupe failed\n"
+    let grouped = op_groupby(mut deduped, "city", "sum", "amount") ?? return "demo groupby failed\n"
+    let out: str = "BloodFrame demo: messy -> clean -> dedupe -> groupby city sum amount\n\n"
+    out.push(table_text(grouped, 20))
+    out.push("\nCleaned frame:\n")
+    out.push(table_text(deduped, 20))
+    out
+}

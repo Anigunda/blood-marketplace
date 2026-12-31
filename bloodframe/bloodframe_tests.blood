@@ -1,0 +1,383 @@
+namespace bloodframe
+
+test "csv quoted currency and commas" {
+    let df = read_csv_text("name,city,amount\nAarav,Hyderabad,\"₹1,250\"\nPriya,Delhi,2000\n")?
+    assert df.nrows() == 2
+    assert df.cols[2].vals[0] == "₹1,250"
+    let amt: f64 = parse_num(df.cols[2].vals[0]) ?? 0.0
+    assert amt == 1250.0
+}
+
+test "schema type inference" {
+    let df = read_csv_text("id,price,active,day\n1,9.5,true,2026-01-05\n2,10,false,2026-01-06\n")?
+    assert col_kind(df, 0) == "int"
+    assert col_kind(df, 1) == "float"
+    assert col_kind(df, 2) == "bool"
+    assert col_kind(df, 3) == "date"
+}
+
+test "clean messy india data" {
+    let df = read_csv_text("customer_name,city,amount,phone,order_date\n  aarav  mehta , hyderabad ,\"₹1,250\",098765 43210,05/01/2026\n")?
+    let out = op_clean(df, "")?
+    assert out.cols[0].vals[0] == "Aarav Mehta"
+    assert out.cols[1].vals[0] == "Hyderabad"
+    assert out.cols[2].vals[0] == "1250"
+    assert out.cols[3].vals[0] == "+919876543210"
+    assert out.cols[4].vals[0] == "2026-01-05"
+}
+
+test "filter numeric and text" {
+    let df = read_csv_text("city,amount\nDelhi,500\nDelhi,1500\nPune,2000\n")?
+    assert op_filter(clone_df(df), "amount>1000")?.nrows() == 2
+    assert op_filter(clone_df(df), "city==delhi")?.nrows() == 2
+    assert op_filter(move df, "city~=del")?.nrows() == 2
+}
+
+test "sort desc numeric" {
+    let df = read_csv_text("city,amount\nA,10\nB,100\nC,2\n")?
+    let out = op_sort(move df, "amount", true)?
+    assert out.cols[0].vals[0] == "B"
+    assert out.cols[0].vals[2] == "C"
+}
+
+test "groupby sum mean count" {
+    let df = read_csv_text("city,amount\nDelhi,500\nDelhi,1500\nPune,2000\n")?
+    let s = op_groupby(mut df, "city", "sum", "amount")?
+    assert s.nrows() == 2
+    assert s.cols[1].vals[0] == "2000"
+    let m = op_groupby(mut df, "city", "mean", "amount")?
+    assert m.cols[1].vals[0] == "1000"
+    let c = op_groupby(mut df, "city", "count", "")?
+    assert c.cols[1].vals[0] == "2"
+}
+
+test "join inner and left" {
+    let left = read_csv_text("city,amount\nDelhi,500\nPune,200\nGoa,100\n")?
+    let right = read_csv_text("city,region\nDelhi,North\nPune,West\n")?
+    assert op_join(left, right, "city", "inner")?.nrows() == 2
+    let lj = op_join(left, right, "city", "left")?
+    assert lj.nrows() == 3
+    assert lj.cols[2].nulls[2]
+}
+
+test "pivot sum" {
+    let df = read_csv_text("city,pay,amount\nDelhi,UPI,100\nDelhi,Card,50\nPune,UPI,200\n")?
+    let out = op_pivot(mut df, "city", "pay", "sum", "amount")?
+    assert out.nrows() == 2
+    assert out.ncols() == 3
+    assert out.cols[1].vals[0] == "100"
+    assert out.cols[2].vals[0] == "50"
+}
+
+test "dedupe dropna fillna" {
+    let df = read_csv_text("city,amount\nDelhi,500\nDelhi,500\nPune,\n")?
+    assert op_dedupe(clone_df(df), empty_cols())?.nrows() == 2
+    assert op_dropna(clone_df(df), empty_cols())?.nrows() == 2
+    let filled = op_fillna(clone_df(df), "amount", "mean")?
+    assert filled.cols[1].vals[2] == "500"
+    let ff = op_fillna(clone_df(df), "amount", "ffill")?
+    assert ff.cols[1].vals[2] == "500"
+}
+
+test "json round trip" {
+    let df = read_json_text("[{\"city\":\"Delhi\",\"amount\":500},{\"city\":\"Pune\",\"amount\":null}]")?
+    assert df.nrows() == 2
+    assert df.cols[1].nulls[1]
+    let text = df.to_json()
+    assert text.contains("\"Delhi\"")
+    let back = read_json_text(text)?
+    assert back.cols[0].vals[1] == "Pune"
+}
+
+test "pipeline clean filter groupby sort" {
+    let df = read_csv_text("city,amount\n delhi ,\"₹500\"\nDELHI,\"₹1,500\"\nPune,100\n")?
+    let res = run_pipeline(move df, "clean | filter amount>200 | groupby city sum amount | sort amount_sum desc")
+    match res {
+        Result.Ok(out) => {
+            assert out.nrows() == 1
+            assert out.cols[0].vals[0] == "Delhi"
+            assert out.cols[1].vals[0] == "2000"
+        }
+        Result.Err(msg) => { assert msg.is_empty() }
+    }
+}
+
+test "pipeline unknown stage fails" {
+    let df = read_csv_text("a\n1\n")?
+    let out = run_pipeline(move df, "frobnicate")
+    assert out.is_err()
+}
+
+test "date and phone helpers" {
+    assert parse_date_iso("05/01/2026") == "2026-01-05"
+    assert parse_date_iso("5 Jan 2026") == "2026-01-05"
+    assert parse_date_iso("Jan 5, 2026") == "2026-01-05"
+    assert parse_date_iso("2026/01/05") == "2026-01-05"
+    assert normalize_phone_in("(+91) 98765-43210") == "+919876543210"
+    assert normalize_phone_in("12345") == ""
+}
+
+test "workbook json export shape" {
+    let df = read_csv_text("city,amount\nDelhi,500\n")?
+    let wb = workbook_json(df, "Data")
+    assert wb.contains("\"name\":\"Data\"")
+    assert wb.contains("\"A1\":{\"raw\":\"city\"}")
+    assert wb.contains("\"B2\":{\"raw\":\"500\"}")
+}
+
+test "head tail select describe" {
+    let df = read_csv_text("city,amount\nA,1\nB,2\nC,3\n")?
+    assert op_head(clone_df(df), 2).nrows() == 2
+    assert op_tail(clone_df(df), 1).cols[0].vals[0] == "C"
+    assert op_select(df, ["amount"])?.ncols() == 1
+    assert describe_text(mut df).contains("amount (int)")
+}
+
+test "fast parse num variants" {
+    assert (fast_parse_num("₹1,250.50") ?? 0.0) == 1250.5
+    assert (fast_parse_num("(500)") ?? 0.0) == -500.0
+    assert (fast_parse_num("-2.5e3") ?? 0.0) == -2500.0
+    assert (fast_parse_num("10%") ?? 0.0) == 10.0
+    assert fast_parse_num("hello").is_none()
+    assert fast_parse_num("12a").is_none()
+    assert fast_parse_num("").is_none()
+    assert is_null_text(" NULL ")
+    assert is_null_text("n/a")
+    assert !is_null_text("Delhi")
+}
+
+test "csv projection pushdown" {
+    let df = read_csv_projected("a,b,c\n1,2,3\n4,5,6\n", ["c", "a"])?
+    assert df.ncols() == 2
+    assert df.cols[0].name == "a"
+    assert df.cols[1].name == "c"
+    assert df.cols[1].vals[1] == "6"
+    let q = read_csv_projected("a,b\n\"x,y\",2\n", ["b"])?
+    assert q.ncols() == 1
+    assert q.cols[0].vals[0] == "2"
+}
+
+test "typed columns built once and reused" {
+    let df = read_csv_text("city,amount\nDelhi,500\nPune,1500\nGoa,\n")?
+    ensure_typed(mut df, 1)
+    assert df.cols[1].typed
+    assert df.cols[1].all_int
+    assert df.cols[1].ints[1] == 1500
+    assert !df.cols[1].num_ok[2]
+    let f = op_filter(move df, "amount>1000")?
+    assert f.nrows() == 1
+    assert f.cols[1].typed
+    assert f.cols[1].nums[0] == 1500.0
+}
+
+test "in-place filter sort compaction keeps rows aligned" {
+    let df = read_csv_text("city,amount\nA,10\nB,100\nC,2\nD,50\n")?
+    let f = op_filter(move df, "amount>=10")?
+    assert f.nrows() == 3
+    assert f.cols[0].vals[2] == "D"
+    assert f.cols[1].nums[2] == 50.0
+    let s = op_sort(move f, "amount", false)?
+    assert s.cols[0].vals[0] == "A"
+    assert s.cols[0].vals[1] == "D"
+    assert s.cols[0].vals[2] == "B"
+    assert s.cols[1].nums[2] == 100.0
+    let t = op_sort(clone_df(s), "city", true)?
+    assert t.cols[0].vals[0] == "D"
+    assert t.cols[1].vals[0] == "50"
+}
+
+test "csv field scan edges" {
+    let df = read_csv_text("a,b\n\"x,y\",2\nplain,\n\"q\"\"z\",3")?
+    assert df.nrows() == 3
+    assert df.cols[0].vals[0] == "x,y"
+    assert df.cols[1].nulls[1]
+    assert df.cols[0].vals[2] == "q\"z"
+    let e = read_csv_text("a,b\n1,")?
+    assert e.nrows() == 1
+    assert e.cols[1].nulls[0]
+    let g = read_csv_text("city,amount\n Delhi ,10\nDelhi,20\nPune,5\n")?
+    let grouped = op_groupby(mut g, "city", "sum", "amount")?
+    assert grouped.nrows() == 2
+    assert grouped.cols[1].vals[0] == "30"
+}
+
+test "float column has no ints vector" {
+    let df = read_csv_text("amount\n1.5\n2.5\n")?
+    ensure_typed(mut df, 0)
+    assert !df.cols[0].all_int
+    assert df.cols[0].ints.len() == 0
+    assert df.cols[0].num_count == 2
+}
+
+test "csv loader chunked feed equals whole" {
+    // Quoted comma, escaped quote, quoted newline, CRLF, no trailing NL.
+    let loader = csv_loader_new("city,note,amount", [])?
+    let df = loader.new_frame(4)
+    loader.feed(mut df, "Delhi,\"a,b\",10\r\nPune,\"q\"\"z\",20\n")?
+    loader.feed(mut df, "Goa,\"line1\nline2\",30\nSurat,plain,40")?
+    assert df.nrows() == 4
+    assert df.cols[1].vals[0] == "a,b"
+    assert df.cols[1].vals[1] == "q\"z"
+    assert df.cols[1].vals[2] == "line1\nline2"
+    assert df.cols[2].vals[3] == "40"
+    let whole = read_csv_text("city,note,amount\nDelhi,\"a,b\",10\r\nPune,\"q\"\"z\",20\nGoa,\"line1\nline2\",30\nSurat,plain,40")?
+    assert whole.nrows() == 4
+    assert whole.cols[1].vals[2] == df.cols[1].vals[2]
+    // Projection + interning state persists across feeds.
+    let proj = csv_loader_new("a,city,amount", ["city", "amount"])?
+    let pdf = proj.new_frame(4)
+    proj.feed(mut pdf, "1,Delhi,10\n2,Pune,20\n")?
+    proj.feed(mut pdf, "3,Delhi,30\n")?
+    assert pdf.ncols() == 2
+    assert pdf.nrows() == 3
+    assert pdf.cols[0].vals[2] == "Delhi"
+}
+
+test "csv scan record boundaries" {
+    let buf = std.bytes.Bytes.new()
+    buf.push_str("a,b\n\"x\ny\",2\r\nc,3")
+    let scan = CsvScan { pos: 0, state: 0, boundary: 0 }
+    csv_scan_more(mut scan, buf, 1)
+    assert scan.boundary == 4
+    csv_scan_more(mut scan, buf, 1000000)
+    assert scan.boundary == 13
+    // Split \r\n and split "" escape are ambiguous tails: no boundary
+    // may be reported inside them.
+    let buf2 = std.bytes.Bytes.new()
+    buf2.push_str("a,b\r")
+    let scan2 = CsvScan { pos: 0, state: 0, boundary: 0 }
+    csv_scan_more(mut scan2, buf2, 1000000)
+    assert scan2.boundary == 0
+    buf2.push_str("\nc,\"q\"")
+    csv_scan_more(mut scan2, buf2, 1000000)
+    assert scan2.boundary == 5
+    buf2.push_str("\"z\"\n")
+    csv_scan_more(mut scan2, buf2, 1000000)
+    assert scan2.boundary == buf2.len()
+}
+
+test "group agg chunked equals whole" {
+    let a = read_csv_text("city,amount\nDelhi,500\nPune,2000\nDelhi,1500\n")?
+    let b = read_csv_text("city,amount\nPune,500\nGoa,700\nDelhi,\n")?
+    let state = group_agg_new("mean")
+    state.add(mut a, "city", "amount")?
+    state.add(mut b, "city", "amount")?
+    let out = state.finish()?
+    assert out.nrows() == 3
+    assert out.cols[0].vals[0] == "Delhi"
+    assert out.cols[1].vals[0] == "1000"
+    assert out.cols[1].vals[2] == "1250"
+    let cnt = group_agg_new("count")
+    cnt.add(mut a, "city", "")?
+    cnt.add(mut b, "city", "")?
+    let cout = cnt.finish()?
+    assert cout.cols[1].vals[0] == "3"
+    let mn = group_agg_new("min")
+    mn.add(mut a, "city", "amount")?
+    mn.add(mut b, "city", "amount")?
+    assert mn.finish()?.cols[1].vals[2] == "500"
+}
+
+test "mask compaction head tail typed" {
+    let df = read_csv_text("city,amount\nA,10\nB,100\nC,2\nD,50\n")?
+    ensure_typed(mut df, 1)
+    let tail = op_tail(clone_df(df), 2)
+    assert tail.nrows() == 2
+    assert tail.cols[0].vals[0] == "C"
+    let head = op_head(move df, 2)
+    assert head.nrows() == 2
+    assert head.cols[1].nums[1] == 100.0
+    assert head.cols[1].num_count == 2
+}
+
+test "numeric exponent cap and india currency" {
+    assert fast_parse_num("1e999999999") is Option.None
+    assert fast_parse_num("1e309") is Option.None
+    assert (fast_parse_num("1.5e2") ?? 0.0) == 150.0
+    assert (fast_parse_num("Rs. 1,25,000") ?? 0.0) == 125000.0
+    assert (fast_parse_num("INR 500") ?? 0.0) == 500.0
+    assert (fast_parse_num("1.5L") ?? 0.0) == 150000.0
+    assert (fast_parse_num("2Cr") ?? 0.0) == 20000000.0
+    assert (fast_parse_num("25k") ?? 0.0) == 25000.0
+}
+
+test "date validation leap years and invalid days" {
+    assert parse_date_iso("2026-99-99") == ""
+    assert parse_date_iso("31/02/2026") == ""
+    assert parse_date_iso("29/02/2025") == ""
+    assert parse_date_iso("29/02/2024") == "2024-02-29"
+    assert parse_date_iso("05/01/2026") == "2026-01-05"
+}
+
+test "json unicode escape and control quote" {
+    let df = read_json_text("[{\"price\":\"\\u20b9100\"}]")?
+    assert df.cols[0].vals[0] == "₹100"
+    assert json_quote("a\u{1}b") == "\"a\\u0001b\""
+}
+
+test "dedupe pipe delimiter collision safety" {
+    let df = read_csv_text("a,b\n\"x|y\",z\nx,\"y|z\"\n\"x|y\",z\n")?
+    let out = op_dedupe(move df, [])?
+    assert out.nrows() == 2
+}
+
+test "workbook extract multi-sheet isolation and value preference" {
+    let wb = "{\"sheets\":[{\"name\":\"Sheet1\",\"cells\":{\"A1\":{\"raw\":\"Item\",\"value\":\"Item\"},\"B1\":{\"raw\":\"Total\",\"value\":\"Total\"},\"A2\":{\"raw\":\"Tea\",\"value\":\"Tea\"},\"B2\":{\"raw\":\"=10*2\",\"value\":\"20\"}}},{\"name\":\"Sheet2\",\"cells\":{\"A1\":{\"raw\":\"Leak\",\"value\":\"Leak\"}}}]}"
+    let cells = extract_workbook_cells(wb, "Sheet1")
+    assert cells.len() == 4
+    assert cells[0].0 == "A1" && cells[0].1 == "Item"
+    assert cells[1].0 == "B1" && cells[1].1 == "Total"
+    assert cells[2].0 == "A2" && cells[2].1 == "Tea"
+    assert cells[3].0 == "B2" && cells[3].1 == "20"
+    let s2 = extract_workbook_cells(wb, "Sheet2")
+    assert s2.len() == 1 && s2[0].1 == "Leak"
+    let missing = extract_workbook_cells(wb, "NoSuchSheet")
+    assert missing.len() == 0
+}
+
+test "v030 security and correctness fixes" {
+    // 1. Duplicate JSON keys overwrite current row instead of causing OOB drift
+    let dup = read_json_text("[{\"a\":1,\"a\":2,\"b\":3},{\"a\":4,\"b\":5}]")?
+    assert dup.nrows() == 2
+    assert dup.cols[0].vals.len() == 2 && dup.cols[1].vals.len() == 2
+    assert dup.cols[0].vals[0] == "2" && dup.cols[1].vals[0] == "3"
+
+    // 2. Non-ASCII non-currency strings are not parsed as numbers
+    assert fast_parse_num("東京123") is Option.None
+    assert fast_parse_num("123é") is Option.None
+    assert (fast_parse_num("€42.50") ?? 0.0) == 42.5
+    assert (fast_parse_num("£100") ?? 0.0) == 100.0
+
+    // 3. Earliest operator wins in filter parsing (msg=="a>=b")
+    let fdf = read_csv_text("msg,n\n\"a>=b\",1\nother,2\n")?
+    let fout = op_filter(move fdf, "msg==\"a>=b\"")?
+    assert fout.nrows() == 1 && fout.cols[0].vals[0] == "a>=b"
+
+    // 4. NULL != NULL in join (prevents NULL*NULL explosion)
+    let jl = read_csv_text("k,v\n,1\n,2\nA,3\n")?
+    let jr = read_csv_text("k,w\n,10\n,20\nA,30\n")?
+    let jout = op_join(jl, jr, "k", "inner")?
+    assert jout.nrows() == 1 && jout.cols[0].vals[0] == "A"
+
+    // 5. Mixed numeric/text sort obeys strict weak ordering
+    let sdf = read_csv_text("v\n15x\n10\n2\nabc\n1\n")?
+    let sout = op_sort(move sdf, "v", false)?
+    assert sout.cols[0].vals[0] == "1"
+    assert sout.cols[0].vals[1] == "2"
+    assert sout.cols[0].vals[2] == "10"
+
+    // 6. Structural sheet extraction resists cell spoofing and key reordering
+    let spoof = "{\"sheets\":[{\"cells\":{\"A1\":{\"raw\":\"\\\"name\\\":\\\"Target\\\"\"}},\"name\":\"Decoy\"},{\"cells\":{\"A1\":{\"raw\":\"real\"}},\"name\":\"Target\"}]}"
+    let sc = extract_workbook_cells(spoof, "Target")
+    assert sc.len() == 1 && sc[0].1 == "real"
+
+    // 7. contact_email cleans as email, not phone
+    let cdf = read_csv_text("contact_email\n  Aarav@Example.COM \n")?
+    let cout = op_clean(move cdf, "")?
+    assert cout.cols[0].vals[0] == "aarav@example.com"
+
+    // 8. Leading-zero codes stay strings in JSON
+    let jdf = read_csv_text("code,val\n007,42\n")?
+    let jtxt = jdf.to_json()
+    assert jtxt.contains("\"007\"") && jtxt.contains(": 42")
+}

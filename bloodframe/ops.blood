@@ -1,0 +1,1005 @@
+namespace bloodframe
+
+// DataFrame operations: select/filter/sort/groupby/join/pivot/dedupe/
+// fillna/dropna/clean/describe/head/tail. All pure: DataFrame in,
+// DataFrame (or text) out. Pipeline CLI in main.blood chains these.
+
+/// Materialise rows by index list (shared by filter/sort/head/dedupe).
+pub fn take_rows(df: DataFrame, idx: Vec<u64>) -> DataFrame {
+    let out = DataFrame.new()
+    for c in 0..df.cols.len() {
+        let vals = Vec.with_capacity<str>(idx.len())
+        let nulls = Vec.with_capacity<bool>(idx.len())
+        for k in 0..idx.len() {
+            vals.push(df.cols[c].vals[idx[k]].clone())
+            nulls.push(df.cols[c].nulls[idx[k]])
+        }
+        out.add_col(df.cols[c].name, move vals, move nulls)
+        // carry typed cache through row selection, no re-parse downstream
+        if df.cols[c].typed && df.cols[c].nums.len() == df.cols[c].vals.len() {
+            let oc = out.cols.len() - 1
+            let nums = Vec.with_capacity<f64>(idx.len())
+            let ints = Vec.with_capacity<i64>(idx.len())
+            let ok = Vec.with_capacity<bool>(idx.len())
+            let has_ints = df.cols[c].ints.len() == df.cols[c].vals.len()
+            let nc: u64 = 0
+            for k in 0..idx.len() {
+                nums.push(df.cols[c].nums[idx[k]])
+                if has_ints { ints.push(df.cols[c].ints[idx[k]]) }
+                ok.push(df.cols[c].num_ok[idx[k]])
+                if df.cols[c].num_ok[idx[k]] { nc = nc + 1 }
+            }
+            out.cols[oc].nums = move nums
+            out.cols[oc].ints = move ints
+            out.cols[oc].num_ok = move ok
+            out.cols[oc].all_int = df.cols[c].all_int
+            out.cols[oc].num_count = nc
+            out.cols[oc].typed = true
+        }
+    }
+    out
+}
+
+/// In-place permutation for sort (new[w] = old[idx[w]]), cycle rotation
+/// with mem.take: no string clones, no second frame.
+pub fn permute_rows(move df: DataFrame, idx: Vec<u64>) -> DataFrame {
+    let out = df
+    let n = idx.len()
+    let visited = Vec.with_capacity<bool>(n)
+    for _ in 0..n { visited.push(false) }
+    for start in 0..n {
+        if visited[start] || idx[start] == start { visited[start] = true; continue }
+        // temp = old[start] row, then walk the cycle
+        let tvals: Vec<str> = []
+        let tnulls: Vec<bool> = []
+        let tnums: Vec<f64> = []
+        let tok: Vec<bool> = []
+        let tints: Vec<i64> = []
+        for c in 0..out.cols.len() {
+            tvals.push(move std.mem.take(mut out.cols[c].vals[start]))
+            tnulls.push(out.cols[c].nulls[start])
+            let has_typed = out.cols[c].typed && out.cols[c].nums.len() == n
+            tnums.push(if has_typed { out.cols[c].nums[start] } else { 0.0 })
+            tok.push(if has_typed { out.cols[c].num_ok[start] } else { false })
+            tints.push(if has_typed && out.cols[c].ints.len() == n { out.cols[c].ints[start] } else { 0 })
+        }
+        let cur = start
+        while idx[cur] != start {
+            let src = idx[cur]
+            for c in 0..out.cols.len() {
+                let v = std.mem.take(mut out.cols[c].vals[src])
+                out.cols[c].vals[cur] = move v
+                out.cols[c].nulls[cur] = out.cols[c].nulls[src]
+                if out.cols[c].typed && out.cols[c].nums.len() == n {
+                    out.cols[c].nums[cur] = out.cols[c].nums[src]
+                    out.cols[c].num_ok[cur] = out.cols[c].num_ok[src]
+                    if out.cols[c].ints.len() == n { out.cols[c].ints[cur] = out.cols[c].ints[src] }
+                }
+            }
+            visited[cur] = true
+            cur = src
+        }
+        for c in 0..out.cols.len() {
+            out.cols[c].vals[cur] = move std.mem.take(mut tvals[c])
+            out.cols[c].nulls[cur] = tnulls[c]
+            if out.cols[c].typed && out.cols[c].nums.len() == n {
+                out.cols[c].nums[cur] = tnums[c]
+                out.cols[c].num_ok[cur] = tok[c]
+                if out.cols[c].ints.len() == n { out.cols[c].ints[cur] = tints[c] }
+            }
+        }
+        visited[cur] = true
+    }
+    out
+}
+
+pub fn all_idx(df: DataFrame) -> Vec<u64> {
+    let idx: Vec<u64> = []
+    for r in 0..df.nrows() { idx.push(r) }
+    idx
+}
+
+/// In-place compaction by keep-mask (1 byte/row, vs 8 for a u64 index
+/// vector -- at 1M rows that is 1 MB instead of 8 MB of peak RSS).
+/// Strings move with mem.take, never cloned; typed cache compacts too.
+pub fn compact_mask(move df: DataFrame, mask: Vec<bool>) -> DataFrame {
+    let out = df
+    let n = out.nrows()
+    for c in 0..out.cols.len() {
+        let has_typed = out.cols[c].typed && out.cols[c].nums.len() == n
+        let has_ints = has_typed && out.cols[c].ints.len() == n
+        let w: u64 = 0
+        let nc: u64 = 0
+        for r in 0..n {
+            if !mask[r] { continue }
+            if r != w {
+                let v = std.mem.take(mut out.cols[c].vals[r])
+                out.cols[c].vals[w] = move v
+                out.cols[c].nulls[w] = out.cols[c].nulls[r]
+                if has_typed {
+                    out.cols[c].nums[w] = out.cols[c].nums[r]
+                    out.cols[c].num_ok[w] = out.cols[c].num_ok[r]
+                    if has_ints { out.cols[c].ints[w] = out.cols[c].ints[r] }
+                }
+            }
+            if has_typed && out.cols[c].num_ok[w] { nc = nc + 1 }
+            w = w + 1
+        }
+        out.cols[c].vals.truncate(w)
+        out.cols[c].nulls.truncate(w)
+        if has_typed {
+            out.cols[c].nums.truncate(w)
+            out.cols[c].num_ok.truncate(w)
+            if has_ints { out.cols[c].ints.truncate(w) }
+            out.cols[c].num_count = nc
+        }
+    }
+    out
+}
+
+pub fn op_head(move df: DataFrame, n: u64) -> DataFrame {
+    let out = df
+    let lim = if n < out.nrows() { n } else { out.nrows() }
+    let total = out.nrows()
+    for c in 0..out.cols.len() {
+        let has_typed = out.cols[c].typed && out.cols[c].nums.len() == total
+        out.cols[c].vals.truncate(lim)
+        out.cols[c].nulls.truncate(lim)
+        if has_typed {
+            let has_ints = out.cols[c].ints.len() == total
+            out.cols[c].nums.truncate(lim)
+            out.cols[c].num_ok.truncate(lim)
+            if has_ints { out.cols[c].ints.truncate(lim) }
+            let nc: u64 = 0
+            for r in 0..lim { if out.cols[c].num_ok[r] { nc = nc + 1 } }
+            out.cols[c].num_count = nc
+        }
+    }
+    out
+}
+
+pub fn op_tail(move df: DataFrame, n: u64) -> DataFrame {
+    let start = if n < df.nrows() { df.nrows() - n } else { 0 }
+    let mask = Vec.with_capacity<bool>(df.nrows())
+    for r in 0..df.nrows() { mask.push(r >= start) }
+    compact_mask(move df, mask)
+}
+
+pub fn op_select(df: DataFrame, names: Vec<str>) -> DataFrame fails { FrameError } {
+    let out = DataFrame.new()
+    for k in 0..names.len() {
+        let c = df.require_col(names[k])?
+        let vals = Vec.with_capacity<str>(df.nrows())
+        let nulls = Vec.with_capacity<bool>(df.nrows())
+        for r in 0..df.nrows() {
+            vals.push(df.cols[c].vals[r].clone())
+            nulls.push(df.cols[c].nulls[r])
+        }
+        out.add_col(df.cols[c].name, move vals, move nulls)
+        if df.cols[c].typed && df.cols[c].nums.len() == df.nrows() {
+            let oc = out.cols.len() - 1
+            out.cols[oc].nums = move df.cols[c].nums.slice(0, df.nrows())
+            out.cols[oc].ints = move df.cols[c].ints.slice(0, df.cols[c].ints.len())
+            out.cols[oc].num_ok = move df.cols[c].num_ok.slice(0, df.nrows())
+            out.cols[oc].all_int = df.cols[c].all_int
+            out.cols[oc].num_count = df.cols[c].num_count
+            out.cols[oc].typed = true
+        }
+    }
+    out
+}
+
+/// filter expr: col<op>value, op in > >= < <= == != contains startswith
+/// Numeric compare when both sides parse as numbers, else text compare.
+pub fn op_filter(move df: DataFrame, expr: str) -> DataFrame fails { FrameError } {
+    let parsed = parse_filter_expr(expr)?
+    let c = df.require_col(parsed.0)?
+    let mask = Vec.with_capacity<bool>(df.nrows())
+    // Typed fast path: threshold + op parsed once, cells read from f64 vec.
+    let threshold = fast_parse_num(parsed.2)
+    if threshold is Option.Some(y) && parsed.1 != "contains" && parsed.1 != "startswith" {
+        ensure_typed(mut df, c)
+        if df.cols[c].num_count > 0 {
+            let code = op_code(parsed.1)
+            for r in 0..df.nrows() {
+                if df.cols[c].nulls[r] { mask.push(false); continue }
+                if df.cols[c].num_ok[r] {
+                    mask.push(cmp_code(df.cols[c].nums[r], code, y))
+                } else {
+                    mask.push(row_matches(df.cols[c].vals[r], parsed.1, parsed.2))
+                }
+            }
+            return compact_mask(move df, mask)
+        }
+    }
+    let val_low = lower(trim_all(parsed.2))
+    let val_raw_low = lower(parsed.2)
+    let val_num = parse_num(parsed.2)
+    for r in 0..df.nrows() {
+        mask.push(!df.cols[c].nulls[r] && row_matches_fast(df.cols[c].vals[r], parsed.1, val_raw_low, val_low, val_num))
+    }
+    compact_mask(move df, mask)
+}
+
+// 0 >  1 >=  2 <  3 <=  4 ==  5 !=
+fn op_code(op: str) -> u64 {
+    if op == ">" { return 0 }
+    if op == ">=" { return 1 }
+    if op == "<" { return 2 }
+    if op == "<=" { return 3 }
+    if op == "==" { return 4 }
+    5
+}
+
+fn cmp_code(x: f64, code: u64, y: f64) -> bool {
+    if code == 0 { return x > y }
+    if code == 1 { return x >= y }
+    if code == 2 { return x < y }
+    if code == 3 { return x <= y }
+    if code == 4 { return x == y }
+    x != y
+}
+
+pub fn parse_filter_expr(expr: str) -> (str, str, str) fails { FrameError } {
+    // Scan left-to-right outside quotes so the earliest operator wins (e.g. msg=="a>=b").
+    let ops = [">=", "<=", "!=", "==", "~=", "^=", ">", "<"]
+    let best_pos: u64 = 18446744073709551615
+    let best_k: u64 = 0
+    let in_sq = false
+    let in_dq = false
+    for i in 0..expr.len() {
+        let ch = expr.byte(i)
+        if ch == 34u8 && !in_sq { in_dq = !in_dq; continue }
+        if ch == 39u8 && !in_dq { in_sq = !in_sq; continue }
+        if in_sq || in_dq { continue }
+        for k in 0..ops.len() {
+            let op = ops[k]
+            if i + op.len() <= expr.len() && expr[i..i + op.len()] == op {
+                best_pos = i
+                best_k = k
+                break
+            }
+        }
+        if best_pos != 18446744073709551615 { break }
+    }
+    if best_pos != 18446744073709551615 {
+        let op_str = ops[best_k]
+        let col = expr[0..best_pos].trim()
+        let val = expr[best_pos + op_str.len()..expr.len()].trim()
+        let op = if op_str == "~=" { "contains" } else if op_str == "^=" { "startswith" } else { op_str.clone() }
+        if !col.is_empty() { return (col, op, strip_quotes(val)) }
+    }
+    // word ops: "city contains del" / "name startswith a"
+    let words = expr.split(" ")
+    if words.len() >= 3 && (words[1] == "contains" || words[1] == "startswith") {
+        let val: str = ""
+        for k in 2..words.len() {
+            if k > 2 { val.push(" ") }
+            val.push(words[k])
+        }
+        return (words[0].clone(), words[1].clone(), strip_quotes(val.trim()))
+    }
+    fail FrameError.BadOp { msg: "bad filter expr: ${expr} (use col>value, col==value, col~=text)" }
+}
+
+fn strip_quotes(v: str) -> str {
+    if v.len() >= 2 && ((v.starts_with("\"") && v.ends_with("\"")) || (v.starts_with("'") && v.ends_with("'"))) {
+        return v[1..v.len() - 1].clone()
+    }
+    v.clone()
+}
+
+fn row_matches_fast(cell: str, op: str, val_raw_low: str, val_low: str, val_num: Option<f64>) -> bool {
+    if op == "contains" { return lower(cell).contains(val_raw_low) }
+    if op == "startswith" { return lower(trim_all(cell)).starts_with(val_raw_low) }
+    if val_num is Option.Some(y) {
+        let a = parse_num(cell)
+        if a is Option.Some(x) {
+            if op == ">" { return x > y }
+            if op == ">=" { return x >= y }
+            if op == "<" { return x < y }
+            if op == "<=" { return x <= y }
+            if op == "==" { return x == y }
+            if op == "!=" { return x != y }
+            return false
+        }
+    }
+    let x = lower(trim_all(cell))
+    if op == "==" { return x == val_low }
+    if op == "!=" { return x != val_low }
+    if op == ">" { return x > val_low }
+    if op == ">=" { return x >= val_low || x == val_low }
+    if op == "<" { return x < val_low }
+    if op == "<=" { return x < val_low || x == val_low }
+    false
+}
+
+fn row_matches(cell: str, op: str, val: str) -> bool {
+    row_matches_fast(cell, op, lower(val), lower(trim_all(val)), parse_num(val))
+}
+
+// ---------- sort (depth-bounded quicksort on row indices) ----------
+
+pub fn op_sort(move df: DataFrame, col: str, desc: bool) -> DataFrame fails { FrameError } {
+    let c = df.require_col(col)?
+    ensure_typed(mut df, c)
+    let numeric = df.cols[c].num_count
+    let use_num = numeric > 0 && numeric * 2 >= df.nrows()
+    // Precompute lowered text keys once for non-numeric cells (zero per-compare alloc).
+    let tkeys: Vec<str> = []
+    if !use_num {
+        for r in 0..df.nrows() { tkeys.push(if is_lower_text(df.cols[c].vals[r]) { df.cols[c].vals[r].clone() } else { lower(df.cols[c].vals[r]) }) }
+    } else if numeric < df.nrows() {
+        for r in 0..df.nrows() {
+            if df.cols[c].num_ok[r] || df.cols[c].nulls[r] { tkeys.push("") }
+            else { tkeys.push(if is_lower_text(df.cols[c].vals[r]) { df.cols[c].vals[r].clone() } else { lower(df.cols[c].vals[r]) }) }
+        }
+    }
+    let idx = all_idx(df)
+    sort_idx(df, c, tkeys, use_num, mut idx, 0, idx.len(), desc)
+    permute_rows(move df, idx)
+}
+
+fn cmp_rows(df: DataFrame, c: u64, tkeys: Vec<str>, use_num: bool, a: u64, b: u64) -> i64 {
+    if df.cols[c].nulls[a] && df.cols[c].nulls[b] { return 0 }
+    if df.cols[c].nulls[a] { return 1 }
+    if df.cols[c].nulls[b] { return -1 }
+    if use_num {
+        let na = df.cols[c].num_ok[a]
+        let nb = df.cols[c].num_ok[b]
+        if na && nb {
+            let xv = df.cols[c].nums[a]
+            let yv = df.cols[c].nums[b]
+            if xv < yv { return -1 }
+            if xv > yv { return 1 }
+            return 0
+        }
+        // Strict weak ordering: numeric rows always sort before non-numeric text rows.
+        if na { return -1 }
+        if nb { return 1 }
+    }
+    if tkeys[a] < tkeys[b] { return -1 }
+    if tkeys[a] > tkeys[b] { return 1 }
+    0
+}
+
+fn sort_idx(df: DataFrame, c: u64, tkeys: Vec<str>, use_num: bool, mut idx: Vec<u64>, start_lo: u64, start_hi: u64, desc: bool) {
+    let lo = start_lo
+    let hi = start_hi
+    while hi > lo + 1 {
+        // Median-of-three pivot avoids O(N^2) on sorted/reverse inputs;
+        // recursing only into the smaller partition guarantees O(log N) stack depth.
+        let mid = lo + (hi - lo) / 2
+        let a = idx[lo]
+        let b = idx[mid]
+        let d = idx[hi - 1]
+        let pivot = if before(df, c, tkeys, use_num, a, b, desc) {
+            if before(df, c, tkeys, use_num, b, d, desc) { b }
+            else if before(df, c, tkeys, use_num, a, d, desc) { d }
+            else { a }
+        } else {
+            if before(df, c, tkeys, use_num, a, d, desc) { a }
+            else if before(df, c, tkeys, use_num, b, d, desc) { d }
+            else { b }
+        }
+        let i = lo
+        let j = hi - 1
+        while i <= j {
+            while i < hi && before(df, c, tkeys, use_num, idx[i], pivot, desc) { i = i + 1 }
+            while j > lo && before(df, c, tkeys, use_num, pivot, idx[j], desc) { j = j - 1 }
+            if i <= j {
+                let tmp = idx[i]
+                idx[i] = idx[j]
+                idx[j] = tmp
+                i = i + 1
+                if j == 0 { break }
+                j = j - 1
+            }
+        }
+        let left_hi = j + 1
+        let left_len = if left_hi > lo { left_hi - lo } else { 0 }
+        let right_len = if hi > i { hi - i } else { 0 }
+        if left_len < right_len {
+            if left_len > 1 { sort_idx(df, c, tkeys, use_num, mut idx, lo, left_hi, desc) }
+            lo = i
+        } else {
+            if right_len > 1 { sort_idx(df, c, tkeys, use_num, mut idx, i, hi, desc) }
+            hi = left_hi
+        }
+    }
+}
+
+fn before(df: DataFrame, c: u64, tkeys: Vec<str>, use_num: bool, a: u64, b: u64, desc: bool) -> bool {
+    let cmp = cmp_rows(df, c, tkeys, use_num, a, b)
+    if desc { cmp > 0 } else { cmp < 0 }
+}
+
+// ---------- groupby ----------
+
+/// agg: sum|count|mean|min|max over value col (count ignores value col).
+/// Output cols: <key>, <value>_<agg> (or count), sorted by key.
+/// Dictionary code for key: clone only on first sight.
+fn dict_code(mut pos: Map<str, u64>, mut keys: Vec<str>, key: str) -> u64 {
+    let found = pos.lookup(key)
+    if found is Option.Some(g) { return g }
+    let g = keys.len()
+    pos.insert(move key.clone(), g)
+    keys.push(move key.clone())
+    g
+}
+
+/// Mergeable groupby state: partial aggregates (sum/count/min/max in
+/// f64/u64, never formatted strings) so a file can be aggregated chunk
+/// by chunk and finished once -- mean stays exact, no per-chunk
+/// rounding. Dictionary-encoded keys: a key is cloned only on first
+/// sight; no codes vector is materialised.
+pub struct GroupAgg {
+    agg: str,
+    key_name: str,
+    val_name: str,
+    keys: Vec<str>,
+    sums: Vec<f64>,
+    counts: Vec<u64>,
+    mins: Vec<f64>,
+    maxs: Vec<f64>,
+    pos: Map<str, u64>,
+}
+
+pub fn group_agg_new(agg: str) -> GroupAgg {
+    GroupAgg {
+        agg: agg.clone(), key_name: "", val_name: "",
+        keys: [], sums: [], counts: [], mins: [], maxs: [],
+        pos: Map.new<str, u64>(),
+    }
+}
+
+/// Fold one frame (a whole load, or one streamed chunk) into the state.
+/// Column names are captured from the first frame seen.
+pub fn GroupAgg.add(mut state: GroupAgg, mut df: DataFrame, key_col: str, val_col: str) -> () fails { FrameError } {
+    let kc = df.require_col(key_col)?
+    let vc = if state.agg == "count" { kc } else { df.require_col(val_col)? }
+    if state.key_name.is_empty() {
+        state.key_name = df.cols[kc].name.clone()
+        state.val_name = df.cols[vc].name.clone()
+    }
+    if state.agg != "count" { ensure_typed(mut df, vc) }
+    let is_count = state.agg == "count"
+    for r in 0..df.nrows() {
+        let before = state.keys.len()
+        let g = if df.cols[kc].nulls[r] { dict_code(mut state.pos, mut state.keys, "") }
+            else if is_collapsed(df.cols[kc].vals[r]) { dict_code(mut state.pos, mut state.keys, df.cols[kc].vals[r]) }
+            else { dict_code(mut state.pos, mut state.keys, trim_all(df.cols[kc].vals[r])) }
+        if state.keys.len() > before {
+            state.sums.push(0.0); state.counts.push(0)
+            state.mins.push(0.0); state.maxs.push(0.0)
+        }
+        if is_count {
+            state.counts[g] = state.counts[g] + 1
+        } else if !df.cols[vc].nulls[r] && df.cols[vc].num_ok[r] {
+            let x = df.cols[vc].nums[r]
+            if state.counts[g] == 0 { state.mins[g] = x; state.maxs[g] = x }
+            if x < state.mins[g] { state.mins[g] = x }
+            if x > state.maxs[g] { state.maxs[g] = x }
+            state.sums[g] = state.sums[g] + x
+            state.counts[g] = state.counts[g] + 1
+        }
+    }
+}
+
+pub fn is_valid_agg(agg: str) -> bool {
+    agg == "sum" || agg == "count" || agg == "mean" || agg == "avg" || agg == "min" || agg == "max"
+}
+
+/// Output cols: <key>, <value>_<agg> (or count), sorted by key.
+pub fn GroupAgg.finish(move state: GroupAgg) -> DataFrame fails { FrameError } {
+    let agg = state.agg.clone()
+    if !is_valid_agg(agg) {
+        fail FrameError.BadOp { msg: "unknown aggregation: ${agg} (use sum|count|mean|min|max)" }
+    }
+    let key_name = state.key_name.clone()
+    let val_name = state.val_name.clone()
+    let vals: Vec<str> = []
+    let nulls: Vec<bool> = []
+    let knulls: Vec<bool> = []
+    for g in 0..state.keys.len() {
+        knulls.push(false)
+        let v = if agg == "count" { "${state.counts[g]}" }
+            else if state.counts[g] == 0 { "" }
+            else if agg == "sum" { fmt_num(state.sums[g]) }
+            else if agg == "mean" || agg == "avg" { fmt_num(state.sums[g] / state.counts[g].to_f64()) }
+            else if agg == "min" { fmt_num(state.mins[g]) }
+            else if agg == "max" { fmt_num(state.maxs[g]) }
+            else { "" }
+        nulls.push(v.is_empty() && agg != "count")
+        vals.push(move v)
+    }
+    let out = DataFrame.new()
+    out.add_col(key_name, move state.keys, move knulls)
+    let vname = if agg == "count" { "count" } else { "${val_name}_${agg}" }
+    out.add_col(vname, move vals, move nulls)
+    op_sort(move out, key_name, false)?
+}
+
+pub fn op_groupby(mut df: DataFrame, key_col: str, agg: str, val_col: str) -> DataFrame fails { FrameError } {
+    let state = group_agg_new(agg)
+    state.add(mut df, key_col, val_col)?
+    state.finish()?
+}
+
+/// Returns (keys in first-seen order, row-index groups).
+pub fn group_rows(df: DataFrame, kc: u64) -> (Vec<str>, Vec<Vec<u64>>) {
+    let keys: Vec<str> = []
+    let groups: Vec<Vec<u64>> = []
+    let pos = Map.new<str, u64>()
+    for r in 0..df.nrows() {
+        let before = keys.len()
+        let g = if df.cols[kc].nulls[r] { dict_code(mut pos, mut keys, "") }
+            else if is_collapsed(df.cols[kc].vals[r]) { dict_code(mut pos, mut keys, df.cols[kc].vals[r]) }
+            else { dict_code(mut pos, mut keys, trim_all(df.cols[kc].vals[r])) }
+        if keys.len() > before {
+            let grp: Vec<u64> = [r]
+            groups.push(move grp)
+        } else {
+            groups[g].push(r)
+        }
+    }
+    (keys, groups)
+}
+
+fn agg_value(mut df: DataFrame, vc: u64, rows: Vec<u64>, agg: str) -> str {
+    if agg == "count" { return "${rows.len()}" }
+    ensure_typed(mut df, vc)
+    let sum: f64 = 0.0
+    let n: u64 = 0
+    let mn: f64 = 0.0
+    let mx: f64 = 0.0
+    for k in 0..rows.len() {
+        let r = rows[k]
+        if df.cols[vc].nulls[r] || !df.cols[vc].num_ok[r] { continue }
+        let x = df.cols[vc].nums[r]
+        if n == 0 { mn = x; mx = x }
+        if x < mn { mn = x }
+        if x > mx { mx = x }
+        sum = sum + x
+        n = n + 1
+    }
+    if n == 0 { return "" }
+    if agg == "sum" { return fmt_num(sum) }
+    if agg == "mean" || agg == "avg" { return fmt_num(sum / n.to_f64()) }
+    if agg == "min" { return fmt_num(mn) }
+    if agg == "max" { return fmt_num(mx) }
+    ""
+}
+
+// ---------- pivot: rows=key, cols=distinct pivot values, agg sum/count ----------
+
+pub fn op_pivot(mut df: DataFrame, key_col: str, pivot_col: str, agg: str, val_col: str) -> DataFrame fails { FrameError } {
+    if !is_valid_agg(agg) {
+        fail FrameError.BadOp { msg: "unknown aggregation: ${agg} (use sum|count|mean|min|max)" }
+    }
+    let kc = df.require_col(key_col)?
+    let pc = df.require_col(pivot_col)?
+    let vc = if agg == "count" { kc } else { df.require_col(val_col)? }
+    let row_groups = group_rows(df, kc)
+    let col_groups = group_rows(df, pc)
+    let out = DataFrame.new()
+    let keys: Vec<str> = []
+    let knulls: Vec<bool> = []
+    for g in 0..row_groups.0.len() { keys.push(row_groups.0[g].clone()); knulls.push(false) }
+    out.add_col(df.cols[kc].name, move keys, move knulls)
+    for cg in 0..col_groups.0.len() {
+        let vals: Vec<str> = []
+        let nulls: Vec<bool> = []
+        for rg in 0..row_groups.0.len() {
+            let cell_rows: Vec<u64> = []
+            for k in 0..row_groups.1[rg].len() {
+                let r = row_groups.1[rg][k]
+                let pv_match = if df.cols[pc].nulls[r] { col_groups.0[cg].is_empty() }
+                    else if is_collapsed(df.cols[pc].vals[r]) { df.cols[pc].vals[r] == col_groups.0[cg] }
+                    else { trim_all(df.cols[pc].vals[r]) == col_groups.0[cg] }
+                if pv_match { cell_rows.push(r) }
+            }
+            let v = agg_value(mut df, vc, cell_rows, agg)
+            vals.push(v.clone())
+            nulls.push(v.is_empty())
+        }
+        out.add_col(col_groups.0[cg], move vals, move nulls)
+    }
+    op_sort(move out, df.cols[kc].name, false)?
+}
+
+// ---------- join (hash join, inner|left) ----------
+
+pub fn op_join(left: DataFrame, right: DataFrame, key: str, how: str) -> DataFrame fails { FrameError } {
+    if how != "inner" && how != "left" {
+        fail FrameError.BadOp { msg: "unknown join mode: ${how} (use inner|left)" }
+    }
+    let lk = left.require_col(key)?
+    let rk = right.require_col(key)?
+    // hash right rows by key with linked list via next[] (NULL != NULL prevents NULL*NULL explosion)
+    let head = Map.new<str, i64>()
+    let next: Vec<i64> = []
+    for r in 0..right.nrows() {
+        if right.cols[rk].nulls[r] { next.push(-1); continue }
+        let k = lower(trim_all(right.cols[rk].vals[r]))
+        let prev = head.lookup(k) ?? -1
+        next.push(prev)
+        head.insert(move k, r.to_i64())
+    }
+    let out = DataFrame.new()
+    for c in 0..left.cols.len() {
+        out.add_col(left.cols[c].name, [], [])
+    }
+    for c in 0..right.cols.len() {
+        if c == rk { continue }
+        let name = if left.col_index(right.cols[c].name).is_some() {
+            "${right.cols[c].name}_r"
+        } else { right.cols[c].name.clone() }
+        out.add_col(name, [], [])
+    }
+    for r in 0..left.nrows() {
+        if left.cols[lk].nulls[r] {
+            if how == "left" { push_join_row(mut out, left, r, right, rk, -1) }
+            continue
+        }
+        let k = lower(trim_all(left.cols[lk].vals[r]))
+        let m = head.lookup(k) ?? -1
+        if m < 0 {
+            if how == "left" { push_join_row(mut out, left, r, right, rk, -1) }
+            continue
+        }
+        let cur = m
+        while cur >= 0 {
+            push_join_row(mut out, left, r, right, rk, cur)
+            cur = next[cur.to_u64()]
+        }
+    }
+    out
+}
+
+fn push_join_row(mut out: DataFrame, left: DataFrame, lr: u64, right: DataFrame, rk: u64, rr: i64) {
+    let oc: u64 = 0
+    for c in 0..left.cols.len() {
+        out.cols[oc].vals.push(left.cols[c].vals[lr].clone())
+        out.cols[oc].nulls.push(left.cols[c].nulls[lr])
+        oc = oc + 1
+    }
+    for c in 0..right.cols.len() {
+        if c == rk { continue }
+        if rr < 0 {
+            out.cols[oc].vals.push("")
+            out.cols[oc].nulls.push(true)
+        } else {
+            out.cols[oc].vals.push(right.cols[c].vals[rr.to_u64()].clone())
+            out.cols[oc].nulls.push(right.cols[c].nulls[rr.to_u64()])
+        }
+        oc = oc + 1
+    }
+}
+
+// ---------- dedupe / fillna / dropna ----------
+
+/// subset empty = all columns. Keeps first occurrence.
+pub fn op_dedupe(move df: DataFrame, subset: Vec<str>) -> DataFrame fails { FrameError } {
+    let cols: Vec<u64> = []
+    if subset.len() == 0 {
+        for c in 0..df.cols.len() { cols.push(c) }
+    } else {
+        for k in 0..subset.len() { cols.push(df.require_col(subset[k])?) }
+    }
+    let seen = Set.new<str>()
+    let mask = Vec.with_capacity<bool>(df.nrows())
+    for r in 0..df.nrows() {
+        let key: str = ""
+        for k in 0..cols.len() {
+            if df.cols[cols[k]].nulls[r] {
+                key.push("-:")
+            } else {
+                let v = df.cols[cols[k]].vals[r]
+                if is_collapsed(v) && is_lower_text(v) {
+                    std.text.push_u64(mut key, v.len())
+                    key.push(":")
+                    key.push(v)
+                    key.push(";")
+                } else {
+                    let norm = lower(trim_all(v))
+                    std.text.push_u64(mut key, norm.len())
+                    key.push(":")
+                    key.push(norm)
+                    key.push(";")
+                }
+            }
+        }
+        mask.push(seen.insert(move key))
+    }
+    compact_mask(move df, mask)
+}
+
+pub fn op_dropna(move df: DataFrame, subset: Vec<str>) -> DataFrame fails { FrameError } {
+    let cols: Vec<u64> = []
+    if subset.len() == 0 {
+        for c in 0..df.cols.len() { cols.push(c) }
+    } else {
+        for k in 0..subset.len() { cols.push(df.require_col(subset[k])?) }
+    }
+    let mask = Vec.with_capacity<bool>(df.nrows())
+    for r in 0..df.nrows() {
+        let bad = false
+        for k in 0..cols.len() { if df.cols[cols[k]].nulls[r] { bad = true } }
+        mask.push(!bad)
+    }
+    compact_mask(move df, mask)
+}
+
+/// fillna value, or strategy mean|median-ish(mean)|ffill when value is those words.
+pub fn op_fillna(move df: DataFrame, col: str, value: str) -> DataFrame fails { FrameError } {
+    let c = df.require_col(col)?
+    let out = df
+    invalidate_typed(mut out, c)
+    if value == "ffill" {
+        let last: str = ""
+        let have = false
+        for r in 0..out.nrows() {
+            if out.cols[c].nulls[r] {
+                if have { out.cols[c].vals[r] = last.clone(); out.cols[c].nulls[r] = false }
+            } else {
+                last = out.cols[c].vals[r].clone()
+                have = true
+            }
+        }
+        return out
+    }
+    let fill = if value == "mean" || value == "avg" {
+        agg_value(mut out, c, all_idx(out), "mean")
+    } else if value == "zero" { "0" } else { value.clone() }
+    for r in 0..out.nrows() {
+        if out.cols[c].nulls[r] {
+            out.cols[c].vals[r] = fill.clone()
+            out.cols[c].nulls[r] = fill.is_empty()
+        }
+    }
+    out
+}
+
+pub fn clone_df(df: DataFrame) -> DataFrame {
+    take_rows(df, all_idx(df))
+}
+
+// ---------- clean: BloodSheet cleanup semantics, column-wise ----------
+
+/// clean [col]: trim-all every text cell; title-case name/city-like cols;
+/// normalize phone cols to +91; money cols to plain numbers; date cols
+/// to ISO; emails lowercased/extracted. Heuristic by column name + content.
+pub fn op_clean(move df: DataFrame, only_col: str) -> DataFrame fails { FrameError } {
+    let out = df
+    for c in 0..out.cols.len() {
+        if !only_col.is_empty() && lower(out.cols[c].name) != lower(only_col) { continue }
+        // Classify column ONCE, not per cell (was ~10 contains() x rows).
+        let kind = clean_kind(lower(out.cols[c].name))
+        let changed = false
+        for r in 0..out.nrows() {
+            if out.cols[c].nulls[r] { continue }
+            let raw = out.cols[c].vals[r]
+            // Already-clean fast paths: no clone, no rewrite. This is
+            // most cells in a mostly-clean file (the benchmark case).
+            if is_collapsed(raw) {
+                if kind == 0 { continue }
+                if kind == 5 && is_title_case(raw) { continue }
+                if kind == 4 && is_plain_num(raw) { continue }
+                if kind == 3 && raw.len() == 10 && raw.byte(4) == 45u8 && raw.byte(7) == 45u8 { continue }
+                if kind == 1 && raw.starts_with("+91") && raw.len() == 13 { continue }
+            }
+            let v = if is_collapsed(raw) { raw.clone() } else { trim_all(raw) }
+            let cleaned = clean_cell_kind(kind, v)
+            if cleaned != out.cols[c].vals[r] {
+                out.cols[c].vals[r] = cleaned.clone()
+                out.cols[c].nulls[r] = is_null_text(cleaned)
+                changed = true
+            }
+        }
+        if changed { invalidate_typed(mut out, c) }
+    }
+    if !only_col.is_empty() && out.col_index(only_col).is_none() {
+        fail FrameError.NoColumn { name: only_col.clone() }
+    }
+    out
+}
+
+// 0 text, 1 phone, 2 email, 3 date, 4 money, 5 title
+fn clean_kind(lname: str) -> u64 {
+    if lname.contains("email") || lname.contains("mail") { return 2 }
+    if lname.contains("phone") || lname.contains("mobile") || lname.contains("contact") { return 1 }
+    if lname.contains("date") || lname.contains("_at") || lname == "dob" { return 3 }
+    if lname.contains("amount") || lname.contains("price") || lname.contains("salary")
+        || lname.contains("revenue") || lname.contains("cost") || lname.contains("total")
+        || lname.contains("qty") || lname.contains("quantity") { return 4 }
+    if lname.contains("name") || lname.contains("city") || lname.contains("state")
+        || lname.contains("country") || lname.contains("region") || lname.contains("category") { return 5 }
+    0
+}
+
+fn is_valid_in_phone_fast(v: str) -> bool {
+    if !v.starts_with("+91") || v.len() != 13 { return false }
+    for i in 3..13 { if !is_digit(v.byte(i)) { return false } }
+    true
+}
+
+fn is_iso_date_fast(v: str) -> bool {
+    if v.len() != 10 || v.byte(4) != 45u8 || v.byte(7) != 45u8 { return false }
+    is_digit(v.byte(0)) && is_digit(v.byte(1)) && is_digit(v.byte(2)) && is_digit(v.byte(3))
+        && is_digit(v.byte(5)) && is_digit(v.byte(6)) && is_digit(v.byte(8)) && is_digit(v.byte(9))
+}
+
+fn clean_cell_kind(kind: u64, v: str) -> str {
+    if kind == 1 {
+        if is_valid_in_phone_fast(v) { return v.clone() }
+        let p = normalize_phone_in(v)
+        if !p.is_empty() { return p }
+        return v.clone()
+    }
+    if kind == 2 {
+        let e = extract_email(v)
+        if !e.is_empty() { return e }
+        return lower(v)
+    }
+    if kind == 3 {
+        if is_iso_date_fast(v) { return v.clone() }
+        let d = parse_date_iso(v)
+        if !d.is_empty() { return d }
+        return v.clone()
+    }
+    if kind == 4 {
+        if is_plain_num(v) { return v.clone() }  // already clean number
+        let n = fast_parse_num(v)
+        if n is Option.Some(x) { return fmt_num(x) }
+        return v.clone()
+    }
+    if kind == 5 {
+        if is_title_case(v) { return v.clone() }
+        if fast_parse_num(v).is_some() { return v.clone() }
+        return title_case(v)
+    }
+    v.clone()
+}
+
+// ---------- describe ----------
+
+pub fn describe_text(mut df: DataFrame) -> str {
+    let out: str = "rows=${df.nrows()} cols=${df.ncols()}\n"
+    for c in 0..df.cols.len() {
+        let kind = col_kind(df, c)
+        let nulls: u64 = 0
+        let uniq = Set.new<str>()
+        let uniq_capped = false
+        for r in 0..df.nrows() {
+            if df.cols[c].nulls[r] { nulls = nulls + 1 }
+            else if !uniq_capped {
+                let _ = uniq.insert(lower(trim_all(df.cols[c].vals[r])))
+                if uniq.len() >= 100000 { uniq_capped = true }
+            }
+        }
+        let ulabel = if uniq_capped { ">100000" } else { "${uniq.len()}" }
+        out.push("${df.cols[c].name} (${kind}) nulls=${nulls} unique=${ulabel}")
+        if kind == "int" || kind == "float" {
+            ensure_typed(mut df, c)
+            let cnt: u64 = 0
+            let sum: f64 = 0.0
+            let mn: f64 = 0.0
+            let mx: f64 = 0.0
+            for r in 0..df.nrows() {
+                if !df.cols[c].nulls[r] && df.cols[c].num_ok[r] {
+                    let x = df.cols[c].nums[r]
+                    if cnt == 0 { mn = x; mx = x }
+                    else {
+                        if x < mn { mn = x }
+                        if x > mx { mx = x }
+                    }
+                    sum = sum + x
+                    cnt = cnt + 1
+                }
+            }
+            if cnt > 0 {
+                out.push(" mean=${fmt_num(sum / cnt.to_f64())} min=${fmt_num(mn)} max=${fmt_num(mx)} sum=${fmt_num(sum)}")
+            }
+        }
+        out.push("\n")
+    }
+    out
+}
+
+fn sanitize_table_cell(s: str) -> str {
+    let clean = s.replace("\r", " ").replace("\n", " ")
+    if clean.len() <= 40 { return clean }
+    let cut: u64 = 37
+    // Avoid slicing mid-UTF-8 continuation byte (10xxxxxx).
+    while cut > 0 && (clean.byte(cut) & 192u8) == 128u8 { cut = cut - 1 }
+    "${clean[0..cut]}..."
+}
+
+/// Pretty aligned table for terminal (head/tail/show).
+pub fn table_text(df: DataFrame, max_rows: u64) -> str {
+    let lim = if max_rows < df.nrows() { max_rows } else { df.nrows() }
+    let widths: Vec<u64> = []
+    for c in 0..df.cols.len() {
+        let w = display_width(df.cols[c].name)
+        for r in 0..lim {
+            let cell = if df.cols[c].nulls[r] { "NULL" } else { sanitize_table_cell(df.cols[c].vals[r]) }
+            let cw = display_width(cell)
+            if cw > w { w = cw }
+        }
+        widths.push(w)
+    }
+    let out: str = ""
+    for c in 0..df.cols.len() {
+        if c > 0 { out.push(" | ") }
+        out.push(pad(df.cols[c].name, widths[c]))
+    }
+    out.push("\n")
+    for c in 0..df.cols.len() {
+        if c > 0 { out.push("-+-") }
+        for _ in 0..widths[c] { out.push("-") }
+    }
+    out.push("\n")
+    for r in 0..lim {
+        for c in 0..df.cols.len() {
+            if c > 0 { out.push(" | ") }
+            let cell = if df.cols[c].nulls[r] { "NULL" } else { sanitize_table_cell(df.cols[c].vals[r]) }
+            out.push(pad(cell, widths[c]))
+        }
+        out.push("\n")
+    }
+    if df.nrows() > lim { out.push("... ${df.nrows() - lim} more rows\n") }
+    out
+}
+
+fn display_width(s: str) -> u64 {
+    let w: u64 = 0
+    for i in 0..s.len() {
+        // Count UTF-8 leading bytes (ignore continuation bytes 10xxxxxx)
+        if (s.byte(i) & 192u8) != 128u8 { w += 1 }
+    }
+    w
+}
+
+fn pad(s: str, w: u64) -> str {
+    let out = s.clone()
+    let cur = display_width(s)
+    while cur < w { out.push(" "); cur += 1 }
+    out
+}
+
+fn is_collapsed(s: str) -> bool {
+    if s.is_empty() { return true }
+    if s.byte(0) == 32u8 || s.byte(s.len() - 1) == 32u8 { return false }
+    let prev_space = false
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c == 9u8 || c == 10u8 || c == 13u8 { return false }
+        if c == 32u8 && prev_space { return false }
+        prev_space = c == 32u8
+    }
+    true
+}
+
+fn is_title_case(s: str) -> bool {
+    let word_start = true
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if is_alpha(c) {
+            if word_start && c >= 97u8 && c <= 122u8 { return false }
+            if !word_start && c >= 65u8 && c <= 90u8 { return false }
+            word_start = false
+        } else {
+            word_start = c == 32u8 || c == 45u8 || c == 39u8
+        }
+    }
+    true
+}
+
+fn is_lower_text(s: str) -> bool {
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c >= 65u8 && c <= 90u8 { return false }
+    }
+    true
+}

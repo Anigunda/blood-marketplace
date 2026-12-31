@@ -1,0 +1,165 @@
+namespace bloodsheet
+
+fn messy() -> Workbook {
+    let wb = Workbook.new()
+    // A: names, B: city, C: amount, D: contact blob
+    wb.set_at("S", 0, 0, "  aarav   mehta ")
+    wb.set_at("S", 0, 1, "PRIYA sharma")
+    wb.set_at("S", 0, 2, "aarav mehta")
+    wb.set_at("S", 0, 3, "")
+    wb.set_at("S", 1, 0, "Delhi")
+    wb.set_at("S", 1, 1, "Mumbai")
+    wb.set_at("S", 1, 2, "Delhi")
+    wb.set_at("S", 1, 3, "Delhi")
+    wb.set_at("S", 2, 0, "100")
+    wb.set_at("S", 2, 1, "200")
+    wb.set_at("S", 2, 2, "300")
+    wb.set_at("S", 2, 3, "10000")
+    wb.set_at("S", 3, 0, "mail Aarav@Example.COM or call +91 98765 43210")
+    wb
+}
+
+test "cleanup text case and spaces" {
+    let wb = messy()
+    assert text_of(wb.eval_formula("S", "=TRIMALL(\"  a   b\t c  \")")) == "a b c"
+    assert text_of(wb.eval_formula("S", "=CLEANSPACES(A1)")) == "aarav mehta"
+    assert text_of(wb.eval_formula("S", "=TITLECASE(A1)")) == "Aarav Mehta"
+    assert text_of(wb.eval_formula("S", "=TITLECASE(A2)")) == "Priya Sharma"
+    assert text_of(wb.eval_formula("S", "=UPPER(\"aBc\")")) == "ABC"
+    assert text_of(wb.eval_formula("S", "=LOWER(\"aBc\")")) == "abc"
+    assert text_of(wb.eval_formula("S", "=SLUGIFY(\"Hello, World! 2026\")")) == "hello-world-2026"
+    assert text_of(wb.eval_formula("S", "=STRIPHTML(\"<b>hi</b> there\")")) == "hi there"
+    assert num_of(wb.eval_formula("S", "=WORDCOUNT(\" one two  three \")")) == 3.0
+}
+
+test "cleanup extract" {
+    let wb = messy()
+    assert text_of(wb.eval_formula("S", "=EXTRACT(D1,\"email\")")) == "aarav@example.com"
+    assert text_of(wb.eval_formula("S", "=EXTRACTEMAIL(D1)")) == "aarav@example.com"
+    assert text_of(wb.eval_formula("S", "=EXTRACT(D1,\"phone\")")) == "+919876543210"
+    assert num_of(wb.eval_formula("S", "=EXTRACT(\"price is 1,250.50 only\",\"number\")")) == 1250.5
+    assert text_of(wb.eval_formula("S", "=EXTRACT(\"abc123def\",\"letters\")")) == "abc def"
+    assert text_of(wb.eval_formula("S", "=EXTRACTDIGITS(\"a1b2c3\")")) == "123"
+    assert text_of(wb.eval_formula("S", "=EXTRACT(\"no mail here\",\"email\")")) == ""
+}
+
+test "cleanup split and replace" {
+    let wb = messy()
+    assert text_of(wb.eval_formula("S", "=SPLIT(\"a,b,c\",\",\",2)")) == "b"
+    assert text_of(wb.eval_formula("S", "=SPLIT(\"a-b-c\",\"-\",-1)")) == "c"
+    assert text_of(wb.eval_formula("S", "=SPLIT(\"a,b\")")) == "a"
+    assert num_of(wb.eval_formula("S", "=SPLITCOUNT(\"a,b,c\")")) == 3.0
+    assert text_of(wb.eval_formula("S", "=REPLACEALL(\"aaa\",\"a\",\"b\")")) == "bbb"
+    assert text_of(wb.eval_formula("S", "=REGEXREPLACE(\"abc123def456\",\"[0-9]+\",\"#\")")) == "abc#def#"
+    assert text_of(wb.eval_formula("S", "=REGEXREPLACE(\"2026-12-29\",\"([0-9]+)-([0-9]+)-([0-9]+)\",\"$$3/$$2/$$1\")")) == "29/12/2026"
+    assert text_of(wb.eval_formula("S", "=REGEXMATCH(\"abc123\",\"[0-9]+\")")) == "TRUE"
+    assert text_of(wb.eval_formula("S", "=REGEXEXTRACT(\"order #4521 shipped\",\"[0-9]+\")")) == "4521"
+    assert text_of(wb.eval_formula("S", "=REGEXREPLACE(\"a  b   c\",\"[ ]+\",\" \")")) == "a b c"
+}
+
+test "cleanup phone money date india" {
+    let wb = messy()
+    assert text_of(wb.eval_formula("S", "=NORMALIZEPHONE(\"098765 43210\")")) == "+919876543210"
+    assert text_of(wb.eval_formula("S", "=NORMALIZEPHONE(\"91-9876543210\")")) == "+919876543210"
+    assert text_of(wb.eval_formula("S", "=NORMALIZEPHONE(\"12345\")")) == "#VALUE!"
+    assert num_of(wb.eval_formula("S", "=CURRENCY(\"Rs. 1,25,000\")")) == 125000.0
+    assert num_of(wb.eval_formula("S", "=CURRENCY(\"(2,500)\")")) == 0.0 - 2500.0
+    assert num_of(wb.eval_formula("S", "=CURRENCY(\"1.5L\")")) == 150000.0
+    assert num_of(wb.eval_formula("S", "=CURRENCY(\"2Cr\")")) == 20000000.0
+    assert text_of(wb.eval_formula("S", "=FORMATINR(1234567)")) == "12,34,567"
+    assert text_of(wb.eval_formula("S", "=FORMATINR(1234.5)")) == "1,234.50"
+    assert text_of(wb.eval_formula("S", "=PARSEDATE(\"29/12/2026\")")) == "2026-12-29"
+    assert text_of(wb.eval_formula("S", "=PARSEDATE(\"5 Jan 2027\")")) == "2027-01-05"
+    assert text_of(wb.eval_formula("S", "=PARSEDATE(\"Jan 5, 2027\")")) == "2027-01-05"
+    assert text_of(wb.eval_formula("S", "=PARSEDATE(\"2027-01-05\")")) == "2027-01-05"
+    assert text_of(wb.eval_formula("S", "=PARSEDATE(\"31/02/2026\")")) == "#VALUE!"
+    assert num_of(wb.eval_formula("S", "=YEAR(\"29/12/2026\")")) == 2026.0
+    assert num_of(wb.eval_formula("S", "=MONTH(\"29/12/2026\")")) == 12.0
+}
+
+test "cleanup validation and typeof" {
+    let wb = messy()
+    assert text_of(wb.eval_formula("S", "=ISVALID(\"a@b.com\",\"email\")")) == "TRUE"
+    assert text_of(wb.eval_formula("S", "=ISVALIDEMAIL(\"not-an-email\")")) == "FALSE"
+    assert text_of(wb.eval_formula("S", "=ISVALIDPHONE(\"9876543210\")")) == "TRUE"
+    assert text_of(wb.eval_formula("S", "=ISVALIDDATE(\"29/02/2028\")")) == "TRUE"
+    assert text_of(wb.eval_formula("S", "=ISVALIDDATE(\"29/02/2026\")")) == "FALSE"
+    assert text_of(wb.eval_formula("S", "=VALIDATEPAN(\"ABCPE1234F\")")) == "TRUE"
+    assert text_of(wb.eval_formula("S", "=VALIDATEPAN(\"ABCXE1234F\")")) == "FALSE"
+    assert text_of(wb.eval_formula("S", "=VALIDATEGST(\"36ABCPE1234F1Z5\")")) == "TRUE"
+    assert text_of(wb.eval_formula("S", "=VALIDATEGST(\"99ABCPE1234F1Z5\")")) == "FALSE"
+    assert text_of(wb.eval_formula("S", "=TYPEOF(42)")) == "number"
+    assert text_of(wb.eval_formula("S", "=TYPEOF(\"x\")")) == "text"
+    assert text_of(wb.eval_formula("S", "=TYPEOF(Z9)")) == "empty"
+    assert text_of(wb.eval_formula("S", "=TYPEOF(TRUE)")) == "bool"
+}
+
+test "cleanup dedupe missing fill" {
+    let wb = messy()
+    assert num_of(wb.eval_formula("S", "=UNIQUECOUNT(A1:A4)")) == 2.0
+    assert num_of(wb.eval_formula("S", "=DUPECOUNT(A1:A4)")) == 1.0
+    assert num_of(wb.eval_formula("S", "=MISSING(A1:A4)")) == 1.0
+    assert num_of(wb.eval_formula("S", "=COUNTA(A1:A4)")) == 3.0
+    assert text_of(wb.eval_formula("S", "=ISDUPE(\"aarav mehta\",A1:A4)")) == "TRUE"
+    assert text_of(wb.eval_formula("S", "=FILLBLANK(\"\",\"n/a\")")) == "n/a"
+    assert text_of(wb.eval_formula("S", "=COALESCE(\"\",\"\",\"x\")")) == "x"
+    wb.set_at("S", 4, 0, "North")
+    wb.set_at("S", 4, 2, "South")
+    assert text_of(wb.eval_formula("S", "=FILLDOWN(E1:E3,2)")) == "North"
+    assert text_of(wb.eval_formula("S", "=FILLDOWN(E1:E3,3)")) == "South"
+}
+
+test "cleanup conditional and groupby" {
+    let wb = messy()
+    assert num_of(wb.eval_formula("S", "=SUMIF(B1:B4,\"Delhi\",C1:C4)")) == 10400.0
+    assert num_of(wb.eval_formula("S", "=COUNTIF(B1:B4,\"Delhi\")")) == 3.0
+    assert num_of(wb.eval_formula("S", "=COUNTIF(C1:C4,\">150\")")) == 3.0
+    assert num_of(wb.eval_formula("S", "=COUNTIF(A1:A4,\"*aarav*\")")) == 2.0
+    assert num_of(wb.eval_formula("S", "=AVERAGEIF(B1:B4,\"Mumbai\",C1:C4)")) == 200.0
+    assert num_of(wb.eval_formula("S", "=GROUPBY(B1:B4,C1:C4,\"sum\",\"Delhi\")")) == 10400.0
+    assert num_of(wb.eval_formula("S", "=PIVOT(B1:B4,C1:C4,\"count\",\"Delhi\")")) == 3.0
+    assert num_of(wb.eval_formula("S", "=GROUPBY(B1:B4,C1:C4,\"avg\",\"Delhi\")")) > 3466.0
+    assert num_of(wb.eval_formula("S", "=GROUPBY(B1:B4,C1:C4,\"max\",\"Delhi\")")) == 10000.0
+}
+
+test "cleanup rank outlier stats" {
+    let wb = messy()
+    assert num_of(wb.eval_formula("S", "=RANK(300,C1:C4)")) == 2.0
+    assert num_of(wb.eval_formula("S", "=RANK(100,C1:C4,1)")) == 1.0
+    assert text_of(wb.eval_formula("S", "=OUTLIER(10000,C1:C4)")) == "TRUE"
+    wb.set_at("S", 5, 0, "10")
+    wb.set_at("S", 5, 1, "11")
+    wb.set_at("S", 5, 2, "12")
+    wb.set_at("S", 5, 3, "13")
+    wb.set_at("S", 5, 4, "14")
+    wb.set_at("S", 5, 5, "500")
+    assert text_of(wb.eval_formula("S", "=OUTLIER(500,F1:F6)")) == "TRUE"
+    assert text_of(wb.eval_formula("S", "=OUTLIER(12,F1:F6)")) == "FALSE"
+    assert num_of(wb.eval_formula("S", "=MEDIAN(F1:F5)")) == 12.0
+    assert num_of(wb.eval_formula("S", "=PERCENTILE(F1:F5,0.5)")) == 12.0
+    assert num_of(wb.eval_formula("S", "=STDEV(F1:F5)")) > 1.5
+    assert num_of(wb.eval_formula("S", "=STDEV(F1:F5)")) < 1.7
+}
+
+test "cleanup regressions regex formatinr groupby" {
+    let wb = Workbook.new()
+    // REGEXMATCH must require unquantified literals to match.
+    assert text_of(wb.eval_formula("S", "=REGEXMATCH(\"abc\",\"xyz\")")) == "FALSE"
+    assert text_of(wb.eval_formula("S", "=REGEXMATCH(\"abc\",\"b\")")) == "TRUE"
+    assert text_of(wb.eval_formula("S", "=REGEXMATCH(\"abc\",\"^abc$$\")")) == "TRUE"
+    // FORMATINR rounding carry: 99.999 -> "100", not "99.100".
+    assert text_of(wb.eval_formula("S", "=FORMATINR(99.999)")) == "100"
+    assert text_of(wb.eval_formula("S", "=FORMATINR(999.999)")) == "1,000"
+    assert text_of(wb.eval_formula("S", "=FORMATINR(1234567.5)")) == "12,34,567.50"
+    // AVERAGEIF / GROUPBY ignore non-numeric values in count/min/max.
+    wb.set_at("S", 0, 0, "A")
+    wb.set_at("S", 0, 1, "A")
+    wb.set_at("S", 0, 2, "A")
+    wb.set_at("S", 1, 0, "bad")
+    wb.set_at("S", 1, 1, "10")
+    wb.set_at("S", 1, 2, "20")
+    assert num_of(wb.eval_formula("S", "=AVERAGEIF(A1:A3,\"A\",B1:B3)")) == 15.0
+    assert num_of(wb.eval_formula("S", "=GROUPBY(A1:A3,B1:B3,\"avg\",\"A\")")) == 15.0
+    assert num_of(wb.eval_formula("S", "=GROUPBY(A1:A3,B1:B3,\"min\",\"A\")")) == 10.0
+    assert num_of(wb.eval_formula("S", "=GROUPBY(A1:A3,B1:B3,\"max\",\"A\")")) == 20.0
+}

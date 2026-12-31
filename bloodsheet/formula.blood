@@ -1,0 +1,1295 @@
+namespace bloodsheet
+
+// Formula parser + evaluator.
+//
+// Grammar (loosest first):
+//   comparison := concat ( (=|<>|<=|>=|<|>) concat )*
+//   concat     := add ( & add )*
+//   add        := mul ( (+|-) mul )*
+//   mul        := pow ( (*|/) pow )*
+//   pow        := postfix ( ^ unary )?        // right-associative
+//   unary      := (-|+) unary | pow
+//   postfix    := primary %*
+//   primary    := number | "string" | TRUE | FALSE | ( expr )
+//               | [sheet!]REF [ : [sheet!]REF ]      // A1, $A$1, AA10, S2!B3, 'My Sheet'!B3
+//               | NAME ( [expr (, expr)*] )          // function call
+//
+// The AST is an arena: Vec<Node> with u64 child indices (no Box chains).
+// Evaluation is on demand per cell with cycle detection; errors are
+// Value.Err codes (#DIV/0!, #VALUE!, #REF!, #NAME?, #N/A, #CYCLE!).
+
+@derive(Copy)
+pub enum Op { Add, Sub, Mul, Div, Pow, Concat, Eq, Ne, Lt, Le, Gt, Ge }
+
+pub enum Node {
+    Num { v: f64 },
+    Text { v: str },
+    Bool { v: bool },
+    Ref { sheet: str, col: u64, row: u64 },
+    Range { sheet: str, c1: u64, r1: u64, c2: u64, r2: u64 },
+    Neg { a: u64 },
+    Bin { op: Op, a: u64, b: u64 },
+    Call { name: str, args: Vec<u64> },
+}
+
+pub struct Formula {
+    nodes: Vec<Node>,
+    root: u64,
+}
+
+/// Parse a formula body (with or without the leading "=").
+pub fn parse_formula(src: str) -> Formula fails { SheetError } {
+    let body = src.trim()
+    if body.starts_with("=") { body = body[1..body.len()].clone() }
+    let p = Parser { src: body, pos: 0, depth: 0, nodes: [] }
+    let root = p.parse_expr()?
+    p.skip_ws()
+    if p.pos != p.src.len() {
+        fail SheetError.Parse { at: p.pos, msg: "unexpected trailing input" }
+    }
+    Formula { nodes: move p.nodes, root }
+}
+
+/// One evaluation pass over an immutable workbook: memoized formula-cell
+/// values (dependencies are parsed/evaluated once per pass, not per referrer),
+/// memoized whole-range aggregates, and the cycle-detection set.
+/// A fresh context per top-level call keeps results exact after edits;
+/// bulk callers (CSV/XLSX export, workbook JSON) share one across the sheet.
+/// Values computed while a cycle was hit are never cached: their result can
+/// depend on the entry point (e.g. COALESCE over a cyclic cell).
+/// Cache/visiting keys are packed u64 (sheet<<56 | row<<20 | col), not
+/// address strings; coordinates outside that range (col >= 2^20,
+/// row >= 2^36, sheet >= 256) use the *_big string-keyed maps, which
+/// stay empty in normal use. At 65536 entries the value cache resets
+/// as a new generation instead of stopping: a 1M-row chain keeps its
+/// recent entries (the ones the next row references) and memory stays
+/// bounded. The aggregate cache resets likewise at 8192 entries.
+/// Row mode (streaming CSV eval): raw cells come from row_raw for
+/// row_index on sheet 0 instead of the workbook; the caller proves
+/// every formula reference is row-local before enabling it.
+pub struct EvalCtx {
+    cache: Map<u64, Value>,
+    cache_big: Map<str, Value>,
+    agg_cache: Map<str, Value>,
+    visiting: Set<u64>,
+    visiting_big: Set<str>,
+    cycle_hits: u64,
+    row_mode: bool,
+    row_index: u64,
+    row_raw: Vec<str>,
+}
+
+pub fn EvalCtx.new() -> EvalCtx {
+    EvalCtx {
+        cache: Map.new<u64, Value>(),
+        cache_big: Map.new<str, Value>(),
+        agg_cache: Map.new<str, Value>(),
+        visiting: Set.new<u64>(),
+        visiting_big: Set.new<str>(),
+        cycle_hits: 0,
+        row_mode: false,
+        row_index: 0,
+        row_raw: [],
+    }
+}
+
+/// Point a context at one streamed row (sheet 0, row-local refs only).
+pub fn EvalCtx.set_row(mut ctx: EvalCtx, row: u64, move raw: Vec<str>) {
+    // Row-local entries can never be hit from a later row; drop them
+    // in batches so the cache stays a few thousand entries, not 131k.
+    if ctx.cache.len() > 4096 {
+        ctx.cache = Map.new<u64, Value>()
+        // Visiting is empty between rows but its table keeps the
+        // capacity of every key ever inserted; reset it too.
+        ctx.visiting = Set.new<u64>()
+        ctx.visiting_big = Set.new<str>()
+    }
+    if ctx.agg_cache.len() > 1024 { ctx.agg_cache = Map.new<str, Value>() }
+    ctx.row_mode = true
+    ctx.row_index = row
+    ctx.row_raw = move raw
+}
+
+/// Hand the streamed row buffer back for reuse.
+pub fn EvalCtx.take_row_raw(mut ctx: EvalCtx) -> Vec<str> {
+    let raw = move ctx.row_raw
+    ctx.row_raw = []
+    raw
+}
+
+fn pack_key(i: u64, col: u64, row: u64) -> Option<u64> {
+    if i < 256 && col < 1048576 && row < 68719476736 {
+        Option.Some((i << 56) | (row << 20) | col)
+    } else {
+        Option.None
+    }
+}
+
+fn big_key(i: u64, col: u64, row: u64) -> str {
+    let key = addr_name(col, row)
+    key.push("!")
+    std.text.push_u64(mut key, i)
+    key
+}
+
+fn ctx_cache_get(ctx: EvalCtx, i: u64, col: u64, row: u64) -> Option<Value> {
+    let packed = pack_key(i, col, row)
+    if packed is Option.Some(k) { return ctx.cache.lookup(k) }
+    ctx.cache_big.lookup(big_key(i, col, row))
+}
+
+fn ctx_cache_put(mut ctx: EvalCtx, i: u64, col: u64, row: u64, v: Value) {
+    let packed = pack_key(i, col, row)
+    if packed is Option.Some(k) {
+        if ctx.cache.len() >= 65536 { ctx.cache = Map.new<u64, Value>() }
+        ctx.cache.insert(k, v.clone())
+    } else {
+        if ctx.cache_big.len() >= 65536 { ctx.cache_big = Map.new<str, Value>() }
+        ctx.cache_big.insert(move big_key(i, col, row), v.clone())
+    }
+}
+
+fn ctx_visiting_contains(ctx: EvalCtx, i: u64, col: u64, row: u64) -> bool {
+    let packed = pack_key(i, col, row)
+    if packed is Option.Some(k) { return ctx.visiting.contains(k) }
+    ctx.visiting_big.contains(big_key(i, col, row))
+}
+
+fn ctx_visiting_insert(mut ctx: EvalCtx, i: u64, col: u64, row: u64) {
+    let packed = pack_key(i, col, row)
+    if packed is Option.Some(k) {
+        let _ = ctx.visiting.insert(k)
+    } else {
+        let _ = ctx.visiting_big.insert(move big_key(i, col, row))
+    }
+}
+
+fn ctx_visiting_remove(mut ctx: EvalCtx, i: u64, col: u64, row: u64) {
+    let packed = pack_key(i, col, row)
+    if packed is Option.Some(k) {
+        let _ = ctx.visiting.remove(k)
+    } else {
+        let _ = ctx.visiting_big.remove(big_key(i, col, row))
+    }
+}
+
+/// Evaluate a formula string in the context of a sheet ("" = first sheet).
+/// Parse errors come back as Value.Err "#PARSE!"-style codes, not failures.
+pub fn Workbook.eval_formula(wb: Workbook, sheet: str, src: str) -> Value {
+    let f = parse_formula(src) ?? return Value.Err { code: "#PARSE!" }
+    let ctx = EvalCtx.new()
+    eval_node(wb, sheet, f.nodes, f.root, mut ctx)
+}
+
+/// Computed value of a cell. Missing sheet -> #REF!, cycle -> #CYCLE!.
+pub fn Workbook.cell_value(wb: Workbook, sheet: str, addr: str) -> Value {
+    let rc = parse_addr(addr) ?? return Value.Err { code: "#REF!" }
+    let ctx = EvalCtx.new()
+    eval_cell(wb, sheet, rc.0, rc.1, mut ctx)
+}
+
+pub fn Workbook.value_at(wb: Workbook, sheet: str, col: u64, row: u64) -> Value {
+    let ctx = EvalCtx.new()
+    eval_cell(wb, sheet, col, row, mut ctx)
+}
+
+/// value_at sharing a caller-owned context (bulk export / recalc passes).
+pub fn Workbook.value_at_ctx(wb: Workbook, sheet: str, col: u64, row: u64, mut ctx: EvalCtx) -> Value {
+    eval_cell(wb, sheet, col, row, mut ctx)
+}
+
+/// Evaluated grid, row-major: result[row][col], rows 0..rows, cols 0..cols.
+pub fn Workbook.values_grid(wb: Workbook, sheet: str, cols: u64, rows: u64) -> Vec<Vec<Value>> {
+    let ctx = EvalCtx.new()
+    let out: Vec<Vec<Value>> = Vec.with_capacity<Vec<Value>>(rows)
+    for r in 0..rows {
+        let line: Vec<Value> = Vec.with_capacity<Value>(cols)
+        for c in 0..cols {
+            line.push(move wb.value_at_ctx(sheet, c, r, mut ctx))
+        }
+        out.push(move line)
+    }
+    out
+}
+
+// ---------- parser ----------
+
+struct Parser {
+    src: str,
+    pos: u64,
+    depth: u64,
+    nodes: Vec<Node>,
+}
+
+fn Parser.add(mut p: Parser, move n: Node) -> u64 {
+    p.nodes.push(move n)
+    p.nodes.len() - 1
+}
+
+fn Parser.peek(p: Parser) -> u8 {
+    if p.pos < p.src.len() { p.src.byte(p.pos) } else { 0u8 }
+}
+
+fn Parser.peek_at(p: Parser, off: u64) -> u8 {
+    if p.pos + off < p.src.len() { p.src.byte(p.pos + off) } else { 0u8 }
+}
+
+fn Parser.skip_ws(mut p: Parser) {
+    while p.pos < p.src.len() && (p.peek() == 32u8 || p.peek() == 9u8) {
+        p.pos = p.pos + 1
+    }
+}
+
+fn Parser.eat(mut p: Parser, c: u8) -> bool {
+    p.skip_ws()
+    if p.peek() == c {
+        p.pos = p.pos + 1
+        true
+    } else { false }
+}
+
+fn Parser.expect(mut p: Parser, c: u8, what: str) -> () fails { SheetError } {
+    if !p.eat(c) {
+        fail SheetError.Parse { at: p.pos, msg: what.clone() }
+    }
+}
+
+fn Parser.parse_expr(mut p: Parser) -> u64 fails { SheetError } {
+    if p.depth >= 128 {
+        fail SheetError.Parse { at: p.pos, msg: "formula nesting depth exceeded" }
+    }
+    p.depth = p.depth + 1
+    let res = p.parse_comparison()?
+    p.depth = p.depth - 1
+    res
+}
+
+fn Parser.parse_comparison(mut p: Parser) -> u64 fails { SheetError } {
+    let left = p.parse_concat()?
+    loop {
+        p.skip_ws()
+        let op = Op.Eq
+        let width: u64 = 0
+        if p.peek() == 60u8 && p.peek_at(1) == 62u8 { op = Op.Ne; width = 2 }
+        else if p.peek() == 60u8 && p.peek_at(1) == 61u8 { op = Op.Le; width = 2 }
+        else if p.peek() == 62u8 && p.peek_at(1) == 61u8 { op = Op.Ge; width = 2 }
+        else if p.peek() == 61u8 { op = Op.Eq; width = 1 }
+        else if p.peek() == 60u8 { op = Op.Lt; width = 1 }
+        else if p.peek() == 62u8 { op = Op.Gt; width = 1 }
+        if width == 0 { break }
+        p.pos = p.pos + width
+        let right = p.parse_concat()?
+        left = p.add(move Node.Bin { op, a: left, b: right })
+    }
+    left
+}
+
+fn Parser.parse_concat(mut p: Parser) -> u64 fails { SheetError } {
+    let left = p.parse_add()?
+    while p.eat(38u8) {
+        let right = p.parse_add()?
+        left = p.add(move Node.Bin { op: Op.Concat, a: left, b: right })
+    }
+    left
+}
+
+fn Parser.parse_add(mut p: Parser) -> u64 fails { SheetError } {
+    let left = p.parse_mul()?
+    loop {
+        p.skip_ws()
+        if p.peek() == 43u8 {
+            p.pos = p.pos + 1
+            let right = p.parse_mul()?
+            left = p.add(move Node.Bin { op: Op.Add, a: left, b: right })
+        } else if p.peek() == 45u8 {
+            p.pos = p.pos + 1
+            let right = p.parse_mul()?
+            left = p.add(move Node.Bin { op: Op.Sub, a: left, b: right })
+        } else { break }
+    }
+    left
+}
+
+fn Parser.parse_mul(mut p: Parser) -> u64 fails { SheetError } {
+    let left = p.parse_unary()?
+    loop {
+        p.skip_ws()
+        if p.peek() == 42u8 {
+            p.pos = p.pos + 1
+            let right = p.parse_unary()?
+            left = p.add(move Node.Bin { op: Op.Mul, a: left, b: right })
+        } else if p.peek() == 47u8 {
+            p.pos = p.pos + 1
+            let right = p.parse_unary()?
+            left = p.add(move Node.Bin { op: Op.Div, a: left, b: right })
+        } else { break }
+    }
+    left
+}
+
+fn Parser.parse_unary(mut p: Parser) -> u64 fails { SheetError } {
+    p.skip_ws()
+    if p.peek() == 45u8 {
+        if p.depth >= 128 {
+            fail SheetError.Parse { at: p.pos, msg: "formula nesting depth exceeded" }
+        }
+        p.depth = p.depth + 1
+        p.pos = p.pos + 1
+        let a = p.parse_unary()?
+        p.depth = p.depth - 1
+        return p.add(move Node.Neg { a })
+    }
+    if p.peek() == 43u8 {
+        if p.depth >= 128 {
+            fail SheetError.Parse { at: p.pos, msg: "formula nesting depth exceeded" }
+        }
+        p.depth = p.depth + 1
+        p.pos = p.pos + 1
+        let res = p.parse_unary()?
+        p.depth = p.depth - 1
+        return res
+    }
+    p.parse_pow()?
+}
+
+fn Parser.parse_pow(mut p: Parser) -> u64 fails { SheetError } {
+    let left = p.parse_postfix()?
+    p.skip_ws()
+    if p.peek() == 94u8 {
+        p.pos = p.pos + 1
+        let right = p.parse_unary()?
+        return p.add(move Node.Bin { op: Op.Pow, a: left, b: right })
+    }
+    left
+}
+
+fn Parser.parse_postfix(mut p: Parser) -> u64 fails { SheetError } {
+    let node = p.parse_primary()?
+    loop {
+        p.skip_ws()
+        if p.peek() == 37u8 {
+            p.pos = p.pos + 1
+            let hundred = p.add(move Node.Num { v: 100.0 })
+            node = p.add(move Node.Bin { op: Op.Div, a: node, b: hundred })
+        } else { break }
+    }
+    node
+}
+
+fn Parser.parse_primary(mut p: Parser) -> u64 fails { SheetError } {
+    p.skip_ws()
+    let c = p.peek()
+    if c == 40u8 {
+        p.pos = p.pos + 1
+        let inner = p.parse_expr()?
+        p.expect(41u8, "expected )")?
+        return inner
+    }
+    if c == 34u8 { return p.parse_string()? }
+    if is_digit(c) || (c == 46u8 && is_digit(p.peek_at(1))) {
+        return p.parse_number()?
+    }
+    if c == 39u8 || is_alpha(c) || c == 95u8 || c == 36u8 {
+        return p.parse_ref_or_call()?
+    }
+    fail SheetError.Parse { at: p.pos, msg: "unexpected character" }
+}
+
+fn Parser.parse_number(mut p: Parser) -> u64 fails { SheetError } {
+    let start = p.pos
+    while is_digit(p.peek()) { p.pos = p.pos + 1 }
+    if p.peek() == 46u8 {
+        p.pos = p.pos + 1
+        while is_digit(p.peek()) { p.pos = p.pos + 1 }
+    }
+    if p.peek() == 101u8 || p.peek() == 69u8 {
+        let save = p.pos
+        p.pos = p.pos + 1
+        if p.peek() == 43u8 || p.peek() == 45u8 { p.pos = p.pos + 1 }
+        if is_digit(p.peek()) {
+            while is_digit(p.peek()) { p.pos = p.pos + 1 }
+        } else {
+            p.pos = save
+        }
+    }
+    let text: str = p.src[start..p.pos].clone()
+    let v = std.num.parse_f64(text) ?? fail SheetError.Parse { at: start, msg: "bad number" }
+    p.add(move Node.Num { v })
+}
+
+fn Parser.parse_string(mut p: Parser) -> u64 fails { SheetError } {
+    p.pos = p.pos + 1
+    let b = std.bytes.Bytes.new()
+    loop {
+        if p.pos >= p.src.len() {
+            fail SheetError.Parse { at: p.pos, msg: "unterminated string" }
+        }
+        let c = p.peek()
+        if c == 34u8 {
+            if p.peek_at(1) == 34u8 {
+                b.push_byte(34u8)
+                p.pos = p.pos + 2
+            } else {
+                p.pos = p.pos + 1
+                break
+            }
+        } else {
+            b.push_byte(c)
+            p.pos = p.pos + 1
+        }
+    }
+    let s = b.to_str() ?? fail SheetError.Parse { at: p.pos, msg: "bad string encoding" }
+    p.add(move Node.Text { v: move s })
+}
+
+/// Identifier chars for function / sheet names: letters, digits, _ and .
+fn is_ident(c: u8) -> bool {
+    is_alpha(c) || is_digit(c) || c == 95u8 || c == 46u8
+}
+
+fn Parser.parse_ref_or_call(mut p: Parser) -> u64 fails { SheetError } {
+    let sheet: str = ""
+    // Quoted sheet name: 'My Sheet'!A1  ('' escapes a quote)
+    if p.peek() == 39u8 {
+        p.pos = p.pos + 1
+        let b = std.bytes.Bytes.new()
+        loop {
+            if p.pos >= p.src.len() {
+                fail SheetError.Parse { at: p.pos, msg: "unterminated sheet name" }
+            }
+            if p.peek() == 39u8 {
+                if p.peek_at(1) == 39u8 {
+                    b.push_byte(39u8)
+                    p.pos = p.pos + 2
+                } else {
+                    p.pos = p.pos + 1
+                    break
+                }
+            } else {
+                b.push_byte(p.peek())
+                p.pos = p.pos + 1
+            }
+        }
+        sheet = b.to_str() ?? fail SheetError.Parse { at: p.pos, msg: "bad sheet name" }
+        p.expect(33u8, "expected ! after sheet name")?
+        return p.parse_ref_tail(sheet)?
+    }
+    // Bare word: function name, TRUE/FALSE, sheet name, or cell ref.
+    let start = p.pos
+    if p.peek() == 36u8 { p.pos = p.pos + 1 }
+    while is_ident(p.peek()) || p.peek() == 36u8 { p.pos = p.pos + 1 }
+    let word: str = p.src[start..p.pos].clone()
+    p.skip_ws()
+    if p.peek() == 40u8 {
+        return p.parse_call(upper(word))?
+    }
+    if p.peek() == 33u8 {
+        p.pos = p.pos + 1
+        return p.parse_ref_tail(word)?
+    }
+    let u = upper(word)
+    if u == "TRUE" { return p.add(move Node.Bool { v: true }) }
+    if u == "FALSE" { return p.add(move Node.Bool { v: false }) }
+    // Must be a cell ref, possibly the start of a range.
+    let rc = parse_addr(word) ?? fail SheetError.Parse { at: start, msg: "unknown name" }
+    p.maybe_range("", rc.0, rc.1)?
+}
+
+/// After "Sheet!" — parse the ref (and optional range tail).
+fn Parser.parse_ref_tail(mut p: Parser, sheet: str) -> u64 fails { SheetError } {
+    p.skip_ws()
+    let start = p.pos
+    if p.peek() == 36u8 { p.pos = p.pos + 1 }
+    while is_ident(p.peek()) || p.peek() == 36u8 { p.pos = p.pos + 1 }
+    let word: str = p.src[start..p.pos].clone()
+    let rc = parse_addr(word) ?? fail SheetError.Parse { at: start, msg: "bad cell reference" }
+    p.maybe_range(sheet, rc.0, rc.1)?
+}
+
+fn Parser.maybe_range(mut p: Parser, sheet: str, col: u64, row: u64) -> u64 fails { SheetError } {
+    p.skip_ws()
+    if p.peek() != 58u8 {
+        return p.add(move Node.Ref { sheet: sheet.clone(), col, row })
+    }
+    p.pos = p.pos + 1
+    p.skip_ws()
+    // Optional sheet prefix on the range end (ignored; first sheet wins).
+    if p.peek() == 39u8 {
+        let save = p.pos
+        let probe = p.parse_ref_or_call() ?? {
+            p.pos = save
+            fail SheetError.Parse { at: save, msg: "bad range end" }
+        }
+        return p.range_from_node(sheet, col, row, probe)?
+    }
+    let start = p.pos
+    if p.peek() == 36u8 { p.pos = p.pos + 1 }
+    while is_ident(p.peek()) || p.peek() == 36u8 { p.pos = p.pos + 1 }
+    if p.peek() == 33u8 {
+        p.pos = p.pos + 1
+        let start2 = p.pos
+        if p.peek() == 36u8 { p.pos = p.pos + 1 }
+        while is_ident(p.peek()) || p.peek() == 36u8 { p.pos = p.pos + 1 }
+        let word: str = p.src[start2..p.pos].clone()
+        let rc = parse_addr(word) ?? fail SheetError.Parse { at: start2, msg: "bad range end" }
+        return p.add(move Node.Range { sheet: sheet.clone(), c1: col, r1: row, c2: rc.0, r2: rc.1 })
+    }
+    let word: str = p.src[start..p.pos].clone()
+    let rc = parse_addr(word) ?? fail SheetError.Parse { at: start, msg: "bad range end" }
+    p.add(move Node.Range { sheet: sheet.clone(), c1: col, r1: row, c2: rc.0, r2: rc.1 })
+}
+
+fn Parser.range_from_node(mut p: Parser, sheet: str, col: u64, row: u64, probe: u64) -> u64 fails { SheetError } {
+    match p.nodes[probe] {
+        Node.Ref { col: c2, row: r2, .. } => {
+            p.add(move Node.Range { sheet: sheet.clone(), c1: col, r1: row, c2, r2 })
+        },
+        _ => fail SheetError.Parse { at: p.pos, msg: "bad range end" },
+    }
+}
+
+fn Parser.parse_call(mut p: Parser, name: str) -> u64 fails { SheetError } {
+    p.expect(40u8, "expected (")?
+    let args: Vec<u64> = []
+    p.skip_ws()
+    if p.peek() != 41u8 {
+        loop {
+            let arg = p.parse_expr()?
+            args.push(arg)
+            p.skip_ws()
+            if p.peek() == 44u8 {
+                p.pos = p.pos + 1
+            } else { break }
+        }
+    }
+    p.expect(41u8, "expected )")?
+    p.add(move Node.Call { name: name.clone(), args: move args })
+}
+
+// ---------- evaluator ----------
+
+fn err(code: str) -> Value {
+    Value.Err { code: code.clone() }
+}
+
+// Zero-allocation fast path for simple row-local binary formulas like `=A2*B2`, `=A2+B2`, `=A2-B2`, `=A2/B2`.
+// Returns .Some(val) only when the entire formula matches =<col1><cur_row><op><col2><cur_row>;
+// any more complex syntax falls back to the full parser with identical semantics.
+fn try_fast_row_bin(wb: Workbook, raw: str, eq_pos: u64, row: u64, mut ctx: EvalCtx) -> Option<Value> {
+    let n = raw.len()
+    let p = eq_pos + 1
+    while p < n && raw.byte(p) == 32u8 { p += 1 }
+    if p >= n || !is_alpha(raw.byte(p)) { return Option.None }
+    let c1: u64 = 0
+    let l1: u64 = 0
+    while p < n && is_alpha(raw.byte(p)) {
+        l1 += 1
+        if l1 > 3 { return Option.None }
+        c1 = c1 * 26 + (upper_byte(raw.byte(p)) - 64u8).to_u64()
+        p += 1
+    }
+    let r1: u64 = 0
+    let d1: u64 = 0
+    while p < n && is_digit(raw.byte(p)) {
+        d1 += 1
+        if d1 > 12 { return Option.None }
+        r1 = r1 * 10 + (raw.byte(p) - 48u8).to_u64()
+        p += 1
+    }
+    if d1 == 0 || r1 != row + 1 || c1 == 0 || c1 > 16384 { return Option.None }
+    while p < n && raw.byte(p) == 32u8 { p += 1 }
+    if p >= n { return Option.None }
+    let op = raw.byte(p)
+    if op != 42u8 && op != 43u8 && op != 45u8 && op != 47u8 { return Option.None }
+    p += 1
+    while p < n && raw.byte(p) == 32u8 { p += 1 }
+    if p >= n || !is_alpha(raw.byte(p)) { return Option.None }
+    let c2: u64 = 0
+    let l2: u64 = 0
+    while p < n && is_alpha(raw.byte(p)) {
+        l2 += 1
+        if l2 > 3 { return Option.None }
+        c2 = c2 * 26 + (upper_byte(raw.byte(p)) - 64u8).to_u64()
+        p += 1
+    }
+    let r2: u64 = 0
+    let d2: u64 = 0
+    while p < n && is_digit(raw.byte(p)) {
+        d2 += 1
+        if d2 > 12 { return Option.None }
+        r2 = r2 * 10 + (raw.byte(p) - 48u8).to_u64()
+        p += 1
+    }
+    if d2 == 0 || r2 != row + 1 || c2 == 0 || c2 > 16384 { return Option.None }
+    while p < n && (raw.byte(p) == 32u8 || raw.byte(p) == 13u8) { p += 1 }
+    if p != n { return Option.None }
+    let lv = eval_cell(wb, "", c1 - 1, row, mut ctx)
+    if lv.is_err() { return Option.Some(lv) }
+    let rv = eval_cell(wb, "", c2 - 1, row, mut ctx)
+    if rv.is_err() { return Option.Some(rv) }
+    let x = value_to_num(lv) ?? return Option.Some(err("#VALUE!"))
+    let y = value_to_num(rv) ?? return Option.Some(err("#VALUE!"))
+    let res: f64 = if op == 42u8 { x * y }
+        else if op == 43u8 { x + y }
+        else if op == 45u8 { x - y }
+        else { if y == 0.0 { return Option.Some(err("#DIV/0!")) } else { x / y } }
+    if !is_finite_f64(res) { return Option.Some(err("#NUM!")) }
+    Option.Some(Value.Num { v: res })
+}
+
+fn eval_cell(wb: Workbook, sheet: str, col: u64, row: u64, mut ctx: EvalCtx) -> Value {
+    // Resolve the sheet once, by index: no name clones or case-fold allocs
+    // on the per-cell hot path (sheet_index is allocation-free).
+    let i: u64 = 0
+    if sheet.is_empty() {
+        if wb.sheets.len() == 0 && !ctx.row_mode { return err("#REF!") }
+    } else {
+        i = wb.sheet_index(sheet) ?? return err("#REF!")
+    }
+    if ctx_visiting_contains(ctx, i, col, row) {
+        ctx.cycle_hits = ctx.cycle_hits + 1
+        return err("#CYCLE!")
+    }
+    let cached = ctx_cache_get(ctx, i, col, row)
+    if cached is Option.Some(v) { return v }
+    let raw = if ctx.row_mode && i == 0 {
+        if row == ctx.row_index && col < ctx.row_raw.len() {
+            ctx.row_raw[col].clone()
+        } else { "" }
+    } else {
+        wb.raw_at_idx(i, col, row)
+    }
+    if raw.is_empty() { return Value.Empty }
+    // Formula test without trim() alloc: first non-space byte is "=".
+    let j: u64 = 0
+    while j < raw.len() && (raw.byte(j) == 32u8 || raw.byte(j) == 9u8) { j = j + 1 }
+    if j >= raw.len() || raw.byte(j) != 61u8 {
+        return literal_value(raw)
+    }
+    if ctx.row_mode && i == 0 {
+        ctx_visiting_insert(mut ctx, i, col, row)
+        let fast = try_fast_row_bin(wb, raw, j, row, mut ctx)
+        ctx_visiting_remove(mut ctx, i, col, row)
+        if fast is Option.Some(fv) { return fv }
+    }
+    let f = parse_formula(raw) ?? {
+        let v = err("#PARSE!")
+        ctx_cache_put(mut ctx, i, col, row, v)
+        return v
+    }
+    let hits_before = ctx.cycle_hits
+    ctx_visiting_insert(mut ctx, i, col, row)
+    let cur_sheet = if i < wb.sheets.len() { wb.sheets[i].name } else { "" }
+    let v = eval_node(wb, cur_sheet, f.nodes, f.root, mut ctx)
+    ctx_visiting_remove(mut ctx, i, col, row)
+    if ctx.cycle_hits == hits_before {
+        ctx_cache_put(mut ctx, i, col, row, v)
+    }
+    v
+}
+
+fn resolve_sheet(wb: Workbook, current: str, named: str) -> str {
+    if !named.is_empty() { return named.clone() }
+    if !current.is_empty() { return current.clone() }
+    if wb.sheets.len() > 0 { return wb.sheets[0].name.clone() }
+    ""
+}
+
+fn eval_node(wb: Workbook, sheet: str, nodes: Vec<Node>, id: u64, mut ctx: EvalCtx) -> Value {
+    match nodes[id] {
+        Node.Num { v } => Value.Num { v },
+        Node.Text { v } => Value.Text { v: v.clone() },
+        Node.Bool { v } => Value.Bool { v },
+        Node.Ref { sheet: s, col, row } => {
+            eval_cell(wb, resolve_sheet(wb, sheet, s), col, row, mut ctx)
+        },
+        Node.Range { .. } => err("#VALUE!"),
+        Node.Neg { a } => {
+            let v = eval_node(wb, sheet, nodes, a, mut ctx)
+            if v.is_err() { return v }
+            let n = value_to_num(v) ?? return err("#VALUE!")
+            Value.Num { v: 0.0 - n }
+        },
+        Node.Bin { op, a, b } => eval_bin(wb, sheet, nodes, op, a, b, mut ctx),
+        Node.Call { name, args } => eval_call(wb, sheet, nodes, name, args, mut ctx),
+    }
+}
+
+fn eval_bin(wb: Workbook, sheet: str, nodes: Vec<Node>, op: Op, a: u64, b: u64, mut ctx: EvalCtx) -> Value {
+    let lv = eval_node(wb, sheet, nodes, a, mut ctx)
+    if lv.is_err() { return lv }
+    let rv = eval_node(wb, sheet, nodes, b, mut ctx)
+    if rv.is_err() { return rv }
+    match op {
+        Op.Concat => {
+            let s = value_to_text(lv)
+            let r = value_to_text(rv)
+            if s.len() + r.len() > 32767 { return err("#VALUE!") }
+            s.push(r)
+            Value.Text { v: move s }
+        },
+        Op.Eq => Value.Bool { v: values_equal(lv, rv) },
+        Op.Ne => Value.Bool { v: !values_equal(lv, rv) },
+        Op.Lt => Value.Bool { v: compare_values(lv, rv) < 0 },
+        Op.Le => Value.Bool { v: compare_values(lv, rv) <= 0 },
+        Op.Gt => Value.Bool { v: compare_values(lv, rv) > 0 },
+        Op.Ge => Value.Bool { v: compare_values(lv, rv) >= 0 },
+        _ => {
+            let x = value_to_num(lv) ?? return err("#VALUE!")
+            let y = value_to_num(rv) ?? return err("#VALUE!")
+            let res: f64 = match op {
+                Op.Add => x + y,
+                Op.Sub => x - y,
+                Op.Mul => x * y,
+                Op.Div => if y == 0.0 { return err("#DIV/0!") } else { x / y },
+                Op.Pow => x.pow(y),
+                _ => return err("#VALUE!"),
+            }
+            if !is_finite_f64(res) { return err("#NUM!") }
+            Value.Num { v: res }
+        },
+    }
+}
+
+/// Excel-ish equality: case-insensitive text, Empty equals 0 / "" / FALSE,
+/// different non-empty types are never equal.
+pub fn values_equal(a: Value, b: Value) -> bool {
+    match (a, b) {
+        (Value.Empty, Value.Empty) => true,
+        (Value.Empty, Value.Num { v }) => v == 0.0,
+        (Value.Num { v }, Value.Empty) => v == 0.0,
+        (Value.Empty, Value.Text { v }) => v.is_empty(),
+        (Value.Text { v }, Value.Empty) => v.is_empty(),
+        (Value.Empty, Value.Bool { v }) => !v,
+        (Value.Bool { v }, Value.Empty) => !v,
+        (Value.Num { v: x }, Value.Num { v: y }) => x == y,
+        (Value.Text { v: x }, Value.Text { v: y }) => eq_ignore_case(x, y),
+        (Value.Bool { v: x }, Value.Bool { v: y }) => x == y,
+        _ => false,
+    }
+}
+
+/// Excel ordering: numbers < text (case-insensitive) < FALSE < TRUE.
+/// Empty compares as 0 against numbers, "" against text.
+pub fn compare_values(a: Value, b: Value) -> i64 {
+    if values_equal(a, b) { return 0 }
+    let ra = type_rank(a)
+    let rb = type_rank(b)
+    if ra != rb { return if ra < rb { 0 - 1 } else { 1 } }
+    match (a, b) {
+        (Value.Num { v: x }, Value.Num { v: y }) => if x < y { 0 - 1 } else { 1 },
+        (Value.Text { v: x }, Value.Text { v: y }) => cmp_ignore_case(x, y),
+        (Value.Bool { v: x }, Value.Bool { v: y }) => if !x && y { 0 - 1 } else { 1 },
+        _ => 0,
+    }
+}
+
+fn type_rank(v: Value) -> u64 {
+    match v {
+        Value.Empty => 0,
+        Value.Num { .. } => 0,
+        Value.Text { .. } => 1,
+        Value.Bool { .. } => 2,
+        Value.Err { .. } => 3,
+    }
+}
+
+/// Flatten an argument into values: ranges expand row-major, refs and
+/// expressions contribute one value. Errors inside propagate as Err values.
+/// Values one argument expands to (range area, capped for preallocation).
+fn arg_capacity(nodes: Vec<Node>, id: u64) -> u64 {
+    match nodes[id] {
+        Node.Range { c1, r1, c2, r2, .. } => {
+            let w = std.num.max(c1, c2) - std.num.min(c1, c2) + 1
+            let h = std.num.max(r1, r2) - std.num.min(r1, r2) + 1
+            if w > 65536 || h > 65536 || w * h > 65536 { 65536 } else { w * h }
+        },
+        _ => 1,
+    }
+}
+
+fn flatten_arg_into(wb: Workbook, sheet: str, nodes: Vec<Node>, id: u64, mut ctx: EvalCtx, mut out: Vec<Value>) {
+    match nodes[id] {
+        Node.Range { sheet: s, c1, r1, c2, r2 } => {
+            let name = resolve_sheet(wb, sheet, s)
+            let lo_c = std.num.min(c1, c2)
+            let hi_c = std.num.max(c1, c2)
+            let lo_r = std.num.min(r1, r2)
+            let hi_r = std.num.max(r1, r2)
+            if !ctx.row_mode {
+                let dims = wb.sheet_dims(name)
+                // Cap range expansion to protect against OOM on =CONCAT(A1:Z1000000).
+                if hi_c >= dims.0 && dims.0 > 0 { hi_c = std.num.min(hi_c, std.num.max(dims.0 - 1, lo_c + 255)) }
+                if hi_r >= dims.1 && dims.1 > 0 { hi_r = std.num.min(hi_r, std.num.max(dims.1 - 1, lo_r + 1023)) }
+            }
+            let w = hi_c - lo_c + 1
+            let h = hi_r - lo_r + 1
+            if w > 1000000 || h > 1000000 || w * h > 1000000 || out.len() + w * h > 1000000 {
+                out.push(err("#NUM!"))
+                return
+            }
+            for r in lo_r..=hi_r {
+                for c in lo_c..=hi_c {
+                    out.push(move eval_cell(wb, name, c, r, mut ctx))
+                }
+            }
+        },
+        _ => out.push(move eval_node(wb, sheet, nodes, id, mut ctx)),
+    }
+}
+
+fn flatten_arg(wb: Workbook, sheet: str, nodes: Vec<Node>, id: u64, mut ctx: EvalCtx) -> Vec<Value> {
+    let out: Vec<Value> = Vec.with_capacity<Value>(arg_capacity(nodes, id))
+    flatten_arg_into(wb, sheet, nodes, id, mut ctx, mut out)
+    out
+}
+
+fn flatten_args(wb: Workbook, sheet: str, nodes: Vec<Node>, args: Vec<u64>, mut ctx: EvalCtx) -> Vec<Value> {
+    let cap: u64 = 0
+    for i in 0..args.len() { cap = cap + arg_capacity(nodes, args[i]) }
+    let out: Vec<Value> = Vec.with_capacity<Value>(std.num.min(cap, 65536))
+    for i in 0..args.len() {
+        flatten_arg_into(wb, sheet, nodes, args[i], mut ctx, mut out)
+    }
+    out
+}
+
+/// Numbers among values; .None if any value is an error.
+fn numbers_of(values: Vec<Value>) -> Option<Vec<f64>> {
+    let out: Vec<f64> = Vec.with_capacity<f64>(values.len())
+    for i in 0..values.len() {
+        match values[i] {
+            Value.Num { v } => out.push(v),
+            Value.Err { .. } => return Option.None,
+            _ => {},
+        }
+    }
+    Option.Some(move out)
+}
+
+/// SUM/AVERAGE/MIN/MAX/COUNT without materializing the flattened values
+/// or a numbers vec: one pass over the argument cells. Whole-range calls
+/// (>= 64 cells, range/ref args only) are memoized in the context, so
+/// =SUM(A1:A20000) repeated down a column costs one scan per pass.
+/// Semantics match the old flatten+numbers_of path exactly: only Num
+/// values count, the first error wins, all cells still evaluate.
+fn agg_call(wb: Workbook, sheet: str, nodes: Vec<Node>, n: str, args: Vec<u64>, mut ctx: EvalCtx) -> Value {
+    let key: str = ""
+    let cacheable = true
+    let cells: u64 = 0
+    key.push(n)
+    for i in 0..args.len() {
+        let bounds = range_bounds(nodes, args[i])
+        if bounds is Option.None { cacheable = false; break }
+        let b = bounds ?? ("", 0, 0, 0, 0)
+        let idx = wb.sheet_index(resolve_sheet(wb, sheet, b.0))
+        if idx is Option.None { cacheable = false; break }
+        let w = b.3 - b.1 + 1
+        let h = b.4 - b.2 + 1
+        if w > 1000000 || h > 1000000 { cells = cells + 1000000 }
+        else { cells = cells + w * h }
+        key.push("|")
+        std.text.push_u64(mut key, idx ?? 0)
+        key.push(":")
+        std.text.push_u64(mut key, b.1)
+        key.push(",")
+        std.text.push_u64(mut key, b.2)
+        key.push(":")
+        std.text.push_u64(mut key, b.3)
+        key.push(",")
+        std.text.push_u64(mut key, b.4)
+    }
+    if !cacheable || cells < 64 { key = "" }
+    if !key.is_empty() {
+        let hit = ctx.agg_cache.lookup(key)
+        if hit is Option.Some(v) { return v }
+    }
+    let hits_before = ctx.cycle_hits
+    let total: f64 = 0.0
+    let count: u64 = 0
+    let lo: f64 = 0.0
+    let hi: f64 = 0.0
+    let first: Value = Value.Empty
+    let have_err = false
+    for i in 0..args.len() {
+        let bounds = range_bounds(nodes, args[i])
+        if bounds is Option.Some(b) {
+            let name = resolve_sheet(wb, sheet, b.0)
+            let end_c = b.3
+            let end_r = b.4
+            if !ctx.row_mode {
+                let dims = wb.sheet_dims(name)
+                // Empty cells outside used sheet bounds contribute nothing to SUM/AVERAGE/MIN/MAX/COUNT.
+                if dims.0 == 0 || dims.1 == 0 || b.1 >= dims.0 || b.2 >= dims.1 { continue }
+                end_c = std.num.min(end_c, dims.0 - 1)
+                end_r = std.num.min(end_r, dims.1 - 1)
+            }
+            for r in b.2..=end_r {
+                for c in b.1..=end_c {
+                    let v = eval_cell(wb, name, c, r, mut ctx)
+                    match v {
+                        Value.Num { v: x } => {
+                            total = total + x
+                            if count == 0 || x < lo { lo = x }
+                            if count == 0 || x > hi { hi = x }
+                            count = count + 1
+                        },
+                        Value.Err { .. } => if !have_err { first = v; have_err = true },
+                        _ => {},
+                    }
+                }
+            }
+        } else {
+            let v = eval_node(wb, sheet, nodes, args[i], mut ctx)
+            match v {
+                Value.Num { v: x } => {
+                    total = total + x
+                    if count == 0 || x < lo { lo = x }
+                    if count == 0 || x > hi { hi = x }
+                    count = count + 1
+                },
+                Value.Err { .. } => if !have_err { first = v; have_err = true },
+                _ => {},
+            }
+        }
+    }
+    let result = if have_err { first }
+        else if n == "COUNT" { Value.Num { v: count.to_f64() } }
+        else if n == "SUM" { Value.Num { v: total } }
+        else if count == 0 {
+            if n == "AVERAGE" { err("#DIV/0!") } else { Value.Num { v: 0.0 } }
+        }
+        else if n == "AVERAGE" { Value.Num { v: total / count.to_f64() } }
+        else if n == "MIN" { Value.Num { v: lo } }
+        else { Value.Num { v: hi } }
+    if !key.is_empty() && ctx.cycle_hits == hits_before {
+        if ctx.agg_cache.len() >= 8192 { ctx.agg_cache = Map.new<str, Value>() }
+        ctx.agg_cache.insert(move key, result.clone())
+    }
+    result
+}
+
+fn eval_call(wb: Workbook, sheet: str, nodes: Vec<Node>, name: str, args: Vec<u64>, mut ctx: EvalCtx) -> Value {
+    // Parser already upper-cases call names (parse_ref_or_call).
+    let n = name
+    if n == "IF" {
+        if args.len() < 2 || args.len() > 3 { return err("#VALUE!") }
+        let cond = eval_node(wb, sheet, nodes, args[0], mut ctx)
+        if cond.is_err() { return cond }
+        let yes = value_to_bool(cond) ?? return err("#VALUE!")
+        if yes { return eval_node(wb, sheet, nodes, args[1], mut ctx) }
+        if args.len() == 3 { return eval_node(wb, sheet, nodes, args[2], mut ctx) }
+        return Value.Bool { v: false }
+    }
+    if n == "IFERROR" || n == "IFNA" {
+        if args.len() != 2 { return err("#VALUE!") }
+        let v = eval_node(wb, sheet, nodes, args[0], mut ctx)
+        if v.is_err() {
+            if n == "IFERROR" { return eval_node(wb, sheet, nodes, args[1], mut ctx) }
+            match v {
+                Value.Err { code } => if code == "#N/A" { return eval_node(wb, sheet, nodes, args[1], mut ctx) },
+                _ => {},
+            }
+        }
+        return v
+    }
+    if n == "SUM" || n == "AVERAGE" || n == "AVG" || n == "MIN" || n == "MAX" || n == "COUNT" {
+        if args.len() == 0 { return err("#VALUE!") }
+        let agg_name = if n == "AVG" { "AVERAGE" } else { n }
+        return agg_call(wb, sheet, nodes, agg_name, args, mut ctx)
+    }
+    if n == "CONCAT" || n == "CONCATENATE" {
+        let values = flatten_args(wb, sheet, nodes, args, mut ctx)
+        let s: str = ""
+        for i in 0..values.len() {
+            if values[i].is_err() { return values[i].clone() }
+            let part = value_to_text(values[i])
+            if s.len() + part.len() > 32767 { return err("#VALUE!") }
+            s.push(part)
+        }
+        return Value.Text { v: move s }
+    }
+    if n == "ABS" {
+        if args.len() != 1 { return err("#VALUE!") }
+        let v = eval_node(wb, sheet, nodes, args[0], mut ctx)
+        if v.is_err() { return v }
+        let x = value_to_num(v) ?? return err("#VALUE!")
+        return Value.Num { v: x.abs() }
+    }
+    if n == "SQRT" {
+        if args.len() != 1 { return err("#VALUE!") }
+        let v = eval_node(wb, sheet, nodes, args[0], mut ctx)
+        if v.is_err() { return v }
+        let x = value_to_num(v) ?? return err("#VALUE!")
+        if x < 0.0 { return err("#NUM!") }
+        return Value.Num { v: x.sqrt() }
+    }
+    if n == "POWER" {
+        if args.len() != 2 { return err("#VALUE!") }
+        let av = eval_node(wb, sheet, nodes, args[0], mut ctx)
+        if av.is_err() { return av }
+        let bv = eval_node(wb, sheet, nodes, args[1], mut ctx)
+        if bv.is_err() { return bv }
+        let x = value_to_num(av) ?? return err("#VALUE!")
+        let y = value_to_num(bv) ?? return err("#VALUE!")
+        let r = x.pow(y)
+        if !is_finite_f64(r) { return err("#NUM!") }
+        return Value.Num { v: r }
+    }
+    if n == "MOD" {
+        if args.len() != 2 { return err("#VALUE!") }
+        let av = eval_node(wb, sheet, nodes, args[0], mut ctx)
+        if av.is_err() { return av }
+        let bv = eval_node(wb, sheet, nodes, args[1], mut ctx)
+        if bv.is_err() { return bv }
+        let x = value_to_num(av) ?? return err("#VALUE!")
+        let y = value_to_num(bv) ?? return err("#VALUE!")
+        if y == 0.0 { return err("#DIV/0!") }
+        return Value.Num { v: x - y * (x / y).floor() }
+    }
+    if n == "AND" || n == "OR" {
+        if args.len() == 0 { return err("#VALUE!") }
+        let values = flatten_args(wb, sheet, nodes, args, mut ctx)
+        let res = n == "AND"
+        let any_bool = false
+        for i in 0..values.len() {
+            if values[i].is_err() { return values[i].clone() }
+            let b = value_to_bool(values[i])
+            if b is Option.Some(flag) {
+                any_bool = true
+                if n == "AND" && !flag { res = false }
+                if n == "OR" && flag { res = true }
+            }
+        }
+        if !any_bool { return err("#VALUE!") }
+        return Value.Bool { v: res }
+    }
+    if n == "NOT" {
+        if args.len() != 1 { return err("#VALUE!") }
+        let v = eval_node(wb, sheet, nodes, args[0], mut ctx)
+        if v.is_err() { return v }
+        let b = value_to_bool(v) ?? return err("#VALUE!")
+        return Value.Bool { v: !b }
+    }
+    if n == "ISBLANK" {
+        if args.len() != 1 { return err("#VALUE!") }
+        let v = eval_node(wb, sheet, nodes, args[0], mut ctx)
+        return Value.Bool { v: v is Value.Empty }
+    }
+    if n == "LEN" {
+        if args.len() != 1 { return err("#VALUE!") }
+        let v = eval_node(wb, sheet, nodes, args[0], mut ctx)
+        if v.is_err() { return v }
+        return Value.Num { v: value_to_text(v).len().to_f64() }
+    }
+    if n == "TRIM" {
+        if args.len() != 1 { return err("#VALUE!") }
+        let v = eval_node(wb, sheet, nodes, args[0], mut ctx)
+        if v.is_err() { return v }
+        return Value.Text { v: trim_all(value_to_text(v)) }
+    }
+    if n == "LEFT" || n == "RIGHT" {
+        if args.len() < 1 || args.len() > 2 { return err("#VALUE!") }
+        let v = eval_node(wb, sheet, nodes, args[0], mut ctx)
+        if v.is_err() { return v }
+        let s = value_to_text(v)
+        let cnt: u64 = 1
+        if args.len() == 2 {
+            let cv = eval_node(wb, sheet, nodes, args[1], mut ctx)
+            if cv.is_err() { return cv }
+            let cn = value_to_num(cv) ?? return err("#VALUE!")
+            if cn < 0.0 { return err("#VALUE!") }
+            cnt = std.num.min(cn.floor().to_u64(), s.len())
+        }
+        let k = std.num.min(cnt, s.len())
+        if n == "LEFT" { return Value.Text { v: s[0..k].clone() } }
+        return Value.Text { v: s[s.len() - k..s.len()].clone() }
+    }
+    if n == "MID" {
+        if args.len() != 3 { return err("#VALUE!") }
+        let v = eval_node(wb, sheet, nodes, args[0], mut ctx)
+        if v.is_err() { return v }
+        let s = value_to_text(v)
+        let sv = eval_node(wb, sheet, nodes, args[1], mut ctx)
+        if sv.is_err() { return sv }
+        let lv = eval_node(wb, sheet, nodes, args[2], mut ctx)
+        if lv.is_err() { return lv }
+        let sn = value_to_num(sv) ?? return err("#VALUE!")
+        let ln = value_to_num(lv) ?? return err("#VALUE!")
+        if sn < 1.0 || ln < 0.0 { return err("#VALUE!") }
+        let start = sn.floor().to_u64() - 1
+        if start >= s.len() { return Value.Text { v: "" } }
+        let end = std.num.min(start + ln.floor().to_u64(), s.len())
+        return Value.Text { v: s[start..end].clone() }
+    }
+    if n == "SUBSTITUTE" {
+        if args.len() != 3 { return err("#VALUE!") }
+        let v0 = eval_node(wb, sheet, nodes, args[0], mut ctx)
+        if v0.is_err() { return v0 }
+        let v1 = eval_node(wb, sheet, nodes, args[1], mut ctx)
+        if v1.is_err() { return v1 }
+        let v2 = eval_node(wb, sheet, nodes, args[2], mut ctx)
+        if v2.is_err() { return v2 }
+        let s = value_to_text(v0)
+        let from = value_to_text(v1)
+        let to = value_to_text(v2)
+        if from.is_empty() { return Value.Text { v: move s } }
+        let out = s.replace(from, to)
+        if out.len() > 32767 { return err("#VALUE!") }
+        return Value.Text { v: move out }
+    }
+    if n == "ROUND" {
+        if args.len() < 1 || args.len() > 2 { return err("#VALUE!") }
+        let v = eval_node(wb, sheet, nodes, args[0], mut ctx)
+        if v.is_err() { return v }
+        let x = value_to_num(v) ?? return err("#VALUE!")
+        let digits: f64 = 0.0
+        if args.len() == 2 {
+            let dv = eval_node(wb, sheet, nodes, args[1], mut ctx)
+            if dv.is_err() { return dv }
+            digits = value_to_num(dv) ?? return err("#VALUE!")
+        }
+        let scale = 10.0f64.pow(digits.floor())
+        let scaled = x.abs() * scale
+        let rounded = (scaled + 0.5).floor() / scale
+        return Value.Num { v: if x < 0.0 { 0.0 - rounded } else { rounded } }
+    }
+    if n == "VLOOKUP" { return fn_vlookup(wb, sheet, nodes, args, mut ctx) }
+    if n == "INDEX" { return fn_index(wb, sheet, nodes, args, mut ctx) }
+    if n == "MATCH" { return fn_match(wb, sheet, nodes, args, mut ctx) }
+    let cleaned = eval_cleanup(wb, sheet, nodes, n, args, mut ctx)
+    if cleaned is Option.Some(v) { return v }
+    err("#NAME?")
+}
+
+fn first_err(values: Vec<Value>) -> Value {
+    for i in 0..values.len() {
+        if values[i].is_err() { return values[i].clone() }
+    }
+    err("#VALUE!")
+}
+
+/// Range node -> (sheet, c1, r1, c2, r2) normalized, .None if not a range/ref.
+fn range_bounds(nodes: Vec<Node>, id: u64) -> Option<(str, u64, u64, u64, u64)> {
+    match nodes[id] {
+        Node.Range { sheet, c1, r1, c2, r2 } => Option.Some((
+            sheet.clone(),
+            std.num.min(c1, c2), std.num.min(r1, r2),
+            std.num.max(c1, c2), std.num.max(r1, r2),
+        )),
+        Node.Ref { sheet, col, row } => Option.Some((sheet.clone(), col, row, col, row)),
+        _ => Option.None,
+    }
+}
+
+fn fn_vlookup(wb: Workbook, sheet: str, nodes: Vec<Node>, args: Vec<u64>, mut ctx: EvalCtx) -> Value {
+    if args.len() < 3 || args.len() > 4 { return err("#VALUE!") }
+    let needle = eval_node(wb, sheet, nodes, args[0], mut ctx)
+    if needle.is_err() { return needle }
+    let bounds = range_bounds(nodes, args[1]) ?? return err("#VALUE!")
+    let colv = eval_node(wb, sheet, nodes, args[2], mut ctx)
+    if colv.is_err() { return colv }
+    let coln = value_to_num(colv) ?? return err("#VALUE!")
+    if coln < 1.0 { return err("#VALUE!") }
+    let offset = coln.floor().to_u64() - 1
+    if bounds.1 + offset > bounds.3 { return err("#REF!") }
+    let exact = false
+    if args.len() == 4 {
+        let flag = eval_node(wb, sheet, nodes, args[3], mut ctx)
+        if flag.is_err() { return flag }
+        // Excel: FALSE/0 = exact match, TRUE/1 = approximate.
+        exact = !(value_to_bool(flag) ?? return err("#VALUE!"))
+    }
+    let name = resolve_sheet(wb, sheet, bounds.0)
+    let best_row = bounds.2
+    let found = false
+    for r in bounds.2..=bounds.4 {
+        let cell = eval_cell(wb, name, bounds.1, r, mut ctx)
+        if exact {
+            if values_equal(cell, needle) {
+                return eval_cell(wb, name, bounds.1 + offset, r, mut ctx)
+            }
+        } else {
+            if compare_values(cell, needle) <= 0 {
+                best_row = r
+                found = true
+            } else { break }
+        }
+    }
+    if !exact && found {
+        return eval_cell(wb, name, bounds.1 + offset, best_row, mut ctx)
+    }
+    err("#N/A")
+}
+
+fn fn_index(wb: Workbook, sheet: str, nodes: Vec<Node>, args: Vec<u64>, mut ctx: EvalCtx) -> Value {
+    if args.len() < 2 || args.len() > 3 { return err("#VALUE!") }
+    let bounds = range_bounds(nodes, args[0]) ?? return err("#VALUE!")
+    let rv = eval_node(wb, sheet, nodes, args[1], mut ctx)
+    if rv.is_err() { return rv }
+    let rn = value_to_num(rv) ?? return err("#VALUE!")
+    let cn: f64 = 1.0
+    if args.len() == 3 {
+        let cv = eval_node(wb, sheet, nodes, args[2], mut ctx)
+        if cv.is_err() { return cv }
+        cn = value_to_num(cv) ?? return err("#VALUE!")
+    }
+    // Single-row range with one index means column; single-column means row.
+    let height = bounds.4 - bounds.2 + 1
+    let width = bounds.3 - bounds.1 + 1
+    let row_off: u64 = 0
+    let col_off: u64 = 0
+    if args.len() == 2 && height == 1 && width > 1 {
+        if rn < 1.0 { return err("#REF!") }
+        col_off = rn.floor().to_u64() - 1
+    } else {
+        if rn < 1.0 || cn < 1.0 { return err("#REF!") }
+        row_off = rn.floor().to_u64() - 1
+        col_off = cn.floor().to_u64() - 1
+    }
+    if row_off >= height || col_off >= width { return err("#REF!") }
+    let name = resolve_sheet(wb, sheet, bounds.0)
+    eval_cell(wb, name, bounds.1 + col_off, bounds.2 + row_off, mut ctx)
+}
+
+fn fn_match(wb: Workbook, sheet: str, nodes: Vec<Node>, args: Vec<u64>, mut ctx: EvalCtx) -> Value {
+    if args.len() < 2 || args.len() > 3 { return err("#VALUE!") }
+    let needle = eval_node(wb, sheet, nodes, args[0], mut ctx)
+    if needle.is_err() { return needle }
+    let bounds = range_bounds(nodes, args[1]) ?? return err("#VALUE!")
+    let mode: f64 = 1.0
+    if args.len() == 3 {
+        let mv = eval_node(wb, sheet, nodes, args[2], mut ctx)
+        if mv.is_err() { return mv }
+        mode = value_to_num(mv) ?? return err("#VALUE!")
+    }
+    let name = resolve_sheet(wb, sheet, bounds.0)
+    let height = bounds.4 - bounds.2 + 1
+    let width = bounds.3 - bounds.1 + 1
+    if height > 1 && width > 1 { return err("#N/A") }
+    let count = std.num.max(height, width)
+    let best: u64 = 0
+    let found = false
+    for i in 0..count {
+        let c = if width > 1 { bounds.1 + i } else { bounds.1 }
+        let r = if height > 1 { bounds.2 + i } else { bounds.2 }
+        let cell = eval_cell(wb, name, c, r, mut ctx)
+        if mode == 0.0 {
+            if values_equal(cell, needle) {
+                return Value.Num { v: (i + 1).to_f64() }
+            }
+        } else if mode > 0.0 {
+            if compare_values(cell, needle) <= 0 {
+                best = i + 1
+                found = true
+            } else { break }
+        } else {
+            if compare_values(cell, needle) >= 0 {
+                best = i + 1
+                found = true
+            } else { break }
+        }
+    }
+    if mode != 0.0 && found { return Value.Num { v: best.to_f64() } }
+    err("#N/A")
+}
